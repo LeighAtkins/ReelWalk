@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { PlanShot } from "@reelwalk/core";
 import type { ShotPlanView } from "@/lib/shot-plans";
 
@@ -27,16 +27,37 @@ export function ShotPlanBoard({ initial, initialMedia }: { initial: ShotPlanView
   const [error, setError] = useState<string | null>(null);
   const [notes, setNotes] = useState<Record<string, string>>({});
 
+  const mutation = useRef(0);
+  const poll = useRef<AbortController | null>(null);
+  const [offline, setOffline] = useState(false);
+
   useEffect(() => {
-    if (view.status !== "running") return;
+    if (view.status !== "running" || busy || offline) return;
+    const version = mutation.current;
+    let failures = 0;
     const timer = setInterval(async () => {
-      const answer = await fetch(`/api/plans/${view.id}`, { cache: "no-store" }).then((r) => r.json()).catch(() => null) as { ok?: boolean; plan?: ShotPlanView; media?: Media } | null;
-      if (answer?.ok && answer.plan) { setView(answer.plan); setMedia(answer.media ?? {}); }
+      if (poll.current || version !== mutation.current) return;
+      const controller = new AbortController();
+      poll.current = controller;
+      try {
+        const response = await fetch(`/api/plans/${view.id}`, { cache: "no-store", signal: controller.signal });
+        const answer = await response.json();
+        if (!response.ok || !answer.ok || !answer.plan) throw new Error();
+        if (controller.signal.aborted || version !== mutation.current) return;
+        failures = 0;
+        setView(answer.plan);
+        setMedia(answer.media ?? {});
+      } catch {
+        if (!controller.signal.aborted && version === mutation.current && ++failures >= 3) setOffline(true);
+      } finally { if (poll.current === controller) poll.current = null; }
     }, 6000);
-    return () => clearInterval(timer);
-  }, [view.id, view.status]);
+    return () => { clearInterval(timer); poll.current?.abort(); };
+  }, [view.id, view.status, busy, offline]);
 
   async function act(body: Record<string, unknown>) {
+    mutation.current++;
+    poll.current?.abort();
+    setOffline(false);
     setBusy(true); setError(null);
     try {
       const response = await fetch(`/api/plans/${view.id}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -78,6 +99,7 @@ export function ShotPlanBoard({ initial, initialMedia }: { initial: ShotPlanView
           {view.status === "running" || view.status === "waiting" ? <button className="btn btn-quiet" disabled={busy} onClick={() => act({ action: "stop" })}>Stop</button> : null}
           {view.reelId ? <a className="btn" href={`/reels/${view.reelId}`}>Open the reel</a> : null}
         </div>
+        {offline && <p role="status">Plan updates paused. <button onClick={() => setOffline(false)}>Reconnect</button></p>}
         {error ? <p className="small" style={{ color: "var(--danger)", marginTop: 8 }}>{error}</p> : null}
       </section>
 
@@ -168,43 +190,49 @@ function ShotCard({ shot, index, view, media, busy, note, onNote, onKeep, onRedo
 }
 
 /** A new plan: the brief and how often to stop for the owner. */
-export function NewShotPlan({ presenters, omni = false }: { presenters: { id: string; name: string }[]; omni?: boolean }) {
+export function NewShotPlan({ presenters, omni = false, initialReference = null }: { initialReference?: { id: string; title: string } | null; presenters: { id: string; name: string }[]; omni?: boolean }) {
+  const [reference, setReference] = useState(initialReference);
   const [brief, setBrief] = useState("");
   const [approval, setApproval] = useState("storyboard");
   const [presenterId, setPresenterId] = useState("");
   const [engine, setEngine] = useState(omni ? "omni" : "veo");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const submitting = useRef(false);
   async function plan() {
+    if (submitting.current) return;
+    submitting.current = true;
     setBusy(true); setError(null);
     try {
-      const response = await fetch("/api/plans", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ brief, approval, engine, ...(presenterId ? { presenterId } : {}) }) });
+      const response = await fetch("/api/plans", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ brief, approval, engine, ...(reference ? { referenceId: reference.id } : {}), ...(presenterId ? { presenterId } : {}) }) });
       const answer = await response.json().catch(() => null) as { ok?: boolean; message?: string; plan?: { id: string } } | null;
       if (!response.ok || !answer?.ok || !answer.plan) throw new Error(answer?.message ?? "The plan could not be made.");
       window.location.href = `/plans/${answer.plan.id}`;
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "The plan could not be made.");
+      submitting.current = false;
       setBusy(false);
     }
   }
   return (
     <section className="card stack" style={{ padding: 16, gap: 10 }}>
-      <textarea className="input" rows={4} maxLength={2000} value={brief} onChange={(e) => setBrief(e.target.value)}
+      {reference && <div>Using style reference: {reference.title} <button type="button" disabled={busy} onClick={() => setReference(null)}>Remove</button></div>}
+      <textarea aria-label="Video brief" disabled={busy} className="input" rows={4} maxLength={2000} value={brief} onChange={(e) => setBrief(e.target.value)}
         placeholder="The video: the hook, the rooms, the mood and what the presenter says. For example: she says “Nice room, right? Now look up.” in the entrance hall, the camera tilts up to the chandelier, then flies through the living room, kitchen and terrace." />
       <div className="row" style={{ gap: 8, flexWrap: "wrap" }}>
-        <select className="input" value={approval} onChange={(e) => setApproval(e.target.value)} aria-label="When to stop for you">
+        <select disabled={busy} className="input" value={approval} onChange={(e) => setApproval(e.target.value)} aria-label="When to stop for you">
           <option value="storyboard">Stop after the storyboard</option>
           <option value="each-take">Stop after every take</option>
           <option value="auto">Make it all without stopping</option>
         </select>
         {omni ? (
-          <select className="input" value={engine} onChange={(e) => setEngine(e.target.value)} aria-label="How it is made">
+          <select disabled={busy} className="input" value={engine} onChange={(e) => setEngine(e.target.value)} aria-label="How it is made">
             <option value="omni">Cheap 360p drafts first, final when you confirm</option>
             <option value="veo">Veo, full quality straight away</option>
           </select>
         ) : null}
         {presenters.length ? (
-          <select className="input" value={presenterId} onChange={(e) => setPresenterId(e.target.value)} aria-label="Presenter">
+          <select disabled={busy} className="input" value={presenterId} onChange={(e) => setPresenterId(e.target.value)} aria-label="Presenter">
             <option value="">No presenter</option>
             {presenters.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}
           </select>

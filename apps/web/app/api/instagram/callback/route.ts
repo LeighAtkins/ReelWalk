@@ -1,6 +1,7 @@
 import { cookies } from "next/headers";
 import { NextResponse, type NextRequest } from "next/server";
 import { prisma } from "@reelwalk/db";
+import { canManage } from "@/lib/workspace-access";
 import { appUrl } from "@/lib/app-url";
 import { exchangeCode, isInstagramConfigured, listInstagramAccounts } from "@/lib/instagram";
 import { getCurrentUser } from "@/lib/workspace";
@@ -9,6 +10,7 @@ import { getCurrentUser } from "@/lib/workspace";
 export async function GET(request: NextRequest) {
   const user = await getCurrentUser();
   const base = await appUrl();
+  if (!canManage(user.role)) return NextResponse.redirect(`${base}/account?instagram=owner#instagram`);
   const back = (status: string) => NextResponse.redirect(`${base}/account?instagram=${status}`);
   if (!isInstagramConfigured()) return back("unconfigured");
 
@@ -17,7 +19,7 @@ export async function GET(request: NextRequest) {
   store.delete("rw_ig_state");
   const code = request.nextUrl.searchParams.get("code");
   const state = request.nextUrl.searchParams.get("state");
-  if (!code || !state || !expected || state !== expected) return back("denied");
+  if (!code || !state || !expected || `${user.id}:${user.workspaceId}:${state}` !== expected) return back("denied");
 
   try {
     const { accessToken, expiresAt } = await exchangeCode(code, `${base}/api/instagram/callback`);

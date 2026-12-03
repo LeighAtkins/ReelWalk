@@ -20,7 +20,7 @@ export type FrameRef = { assetId: string; atMs: number };
 
 export type PlanDeps = {
   /** Make and store one keyframe still; returns its new library asset id. */
-  makeKeyframe(input: { user: PlanUser; planId: string; plan: ShotPlan; shot: PlanShot; end: "start" | "end"; presenterId: string | null }): Promise<string>;
+  makeKeyframe(input: { user: PlanUser; planId: string; plan: ShotPlan; shot: PlanShot; end: "start" | "end"; presenterId: string | null }, ensureRunning?: () => Promise<void>): Promise<string>;
   /** Start a take through the web's generation path; returns the generation's id and what it costs. */
   startTake(input: {
     user: PlanUser; requestId: string; prompt: string; shot: PlanShot; first: FrameRef | null; last: FrameRef | null;
@@ -33,10 +33,12 @@ export type PlanDeps = {
   takeFrames(assetId: string): Promise<{ t: number; gray: Gray }[]>;
   stillFrame(frame: FrameRef): Promise<Gray>;
   /** Whether the place stays one place through a take (the continuity judge); null when it could not be asked. */
-  judgeTake(assetId: string): Promise<Continuity | null>;
+  judgeTake(assetId: string, ensureRunning?: () => Promise<void>): Promise<Continuity | null>;
   requestId(planId: string, shotId: string, takeIndex: number): string;
   log?(line: string): void;
 };
+
+export class PlanInterrupted extends Error {}
 
 export const PLAN_LEASE_MS = 5 * 60_000;
 /** How soon a plan with a take in flight is looked at again. */
@@ -79,7 +81,7 @@ export async function refreshTakes(plan: ShotPlan, state: PlanState, deps: Pick<
 type Row = { id: string; workspaceId: string; approval: string; budgetCredits: number; presenterId: string | null; plan: unknown; state: unknown; reelId: string | null; createdBy: PlanUser };
 
 /** One step of a plan; returns the new state and how the plan should be left. */
-export async function runPlanStep(row: Row, plan: ShotPlan, state: PlanState, step: PlanStep, deps: PlanDeps, durations: Map<string, number>, speechEnds: Map<string, number | null> = new Map()): Promise<{ state: PlanState; status?: "waiting" | "done" | "running"; waitingFor?: string; reelId?: string; delayMs?: number }> {
+export async function runPlanStep(row: Row, plan: ShotPlan, state: PlanState, step: PlanStep, deps: PlanDeps, durations: Map<string, number>, speechEnds: Map<string, number | null> = new Map(), ensureRunning?: () => Promise<void>): Promise<{ state: PlanState; status?: "waiting" | "done" | "running"; waitingFor?: string; reelId?: string; delayMs?: number }> {
   const user = { ...row.createdBy, workspaceId: row.workspaceId };
   const takeAsset = (aiShotId: string) => {
     for (const shot of plan.shots) {
@@ -92,7 +94,8 @@ export async function runPlanStep(row: Row, plan: ShotPlan, state: PlanState, st
     case "keyframes": {
       const { shotId, end } = step.frames[0];
       const shot = plan.shots.find((s) => s.id === shotId)!;
-      const assetId = await deps.makeKeyframe({ user, planId: row.id, plan, shot, end, presenterId: shot.presenter ? row.presenterId : null });
+      await ensureRunning?.();
+      const assetId = await deps.makeKeyframe({ user, planId: row.id, plan, shot, end, presenterId: shot.presenter ? row.presenterId : null }, ensureRunning);
       shot[end] = { ...shot[end], assetId, atMs: 0 };
       deps.log?.(`shot-plan ${row.id}: keyframe ${shotId} ${end} -> ${assetId}`);
       return { state };
@@ -110,6 +113,7 @@ export async function runPlanStep(row: Row, plan: ShotPlan, state: PlanState, st
       });
       const { first, last } = extendOf ? { first: null, last: null } : takeFrames(plan, state, shot.id, takeAsset);
       const index = state.shots[shot.id]?.takes.length ?? 0;
+      await ensureRunning?.();
       const started = await deps.startTake({ user, requestId: deps.requestId(row.id, shot.id, index), prompt: takePrompt(plan, shot, step.note), shot, first, last, engine: planEngine(state), tier, extendOf });
       deps.log?.(`shot-plan ${row.id}: ${tier} take ${shot.id} #${step.attempt} -> ${started.id}${extendOf ? ` (extends ${extendOf})` : ""}`);
       return { state: withTakeStarted(state, shot.id, { aiShotId: started.id, status: "queued", credits: started.credits, tier, ...(step.note ? { note: step.note.slice(0, 400) } : {}) }), delayMs: PLAN_POLL_MS };
@@ -120,7 +124,11 @@ export async function runPlanStep(row: Row, plan: ShotPlan, state: PlanState, st
       const take = s.takes.find((t) => t.aiShotId === step.aiShotId)!;
       const { first, last } = takeFrames(plan, state, shot.id, takeAsset);
       const frames = await deps.takeFrames(take.assetId!);
-      const continuity = await deps.judgeTake(take.assetId!).catch(() => null);
+      await ensureRunning?.();
+      const continuity = await deps.judgeTake(take.assetId!, ensureRunning).catch(error => {
+        if (error instanceof PlanInterrupted) throw error;
+        return null;
+      });
       const measured = { ...measureTake(frames, first ? await deps.stillFrame(first) : null, last ? await deps.stillFrame(last) : null), continuity };
       const verdict = checkTake(shot, measured);
       deps.log?.(`shot-plan ${row.id}: check ${shot.id} ${take.aiShotId}: ${verdict.pass ? "passed" : verdict.problems.join(" ")} (end ${measured.endChange?.toFixed(3) ?? "-"}, ${measured.motion?.kind ?? "?"})`);
@@ -151,7 +159,13 @@ export async function processShotPlans(deps: PlanDeps): Promise<boolean> {
   const claimed = await prisma.shotPlan.updateMany({ where: { id: due.id, status: "running", ...free }, data: { leaseToken: token, leaseUntil: new Date(Date.now() + PLAN_LEASE_MS) } });
   if (claimed.count !== 1) return true;
   const row = await prisma.shotPlan.findUniqueOrThrow({ where: { id: due.id }, include: { createdBy: { select: { id: true, workspaceId: true, email: true } } } });
-  const save = (data: Record<string, unknown>) => prisma.shotPlan.updateMany({ where: { id: row.id, leaseToken: token }, data });
+  const lease = { id: row.id, leaseToken: token };
+  const running = { ...lease, status: "running" };
+  const save = (data: Record<string, unknown>) => prisma.shotPlan.updateMany({ where: running, data });
+  const interrupted = new PlanInterrupted("Plan stopped or lease replaced");
+  const ensureRunning = async () => {
+    if (!await prisma.shotPlan.findFirst({ where: running, select: { id: true } })) throw interrupted;
+  };
   try {
     const plan = shotPlanSchema.parse(row.plan);
     let state = planStateSchema.parse(row.state ?? {});
@@ -170,24 +184,29 @@ export async function processShotPlans(deps: PlanDeps): Promise<boolean> {
     }
     let status: string = "running", waitingFor: string | null = null, delayMs = 0, reelId = row.reelId;
     for (let i = 0; i < STEPS_PER_PASS; i++) {
+      await ensureRunning();
       state = acceptPassed(plan, state, options);
       const step = nextPlanStep(plan, state, options, phaseCredits(state));
-      const out = await runPlanStep({ ...row, reelId }, plan, state, step, deps, durations, speechEnds);
+      const out = await runPlanStep({ ...row, reelId }, plan, state, step, deps, durations, speechEnds, ensureRunning);
       state = out.state;
       if (out.reelId) reelId = out.reelId;
       // Save after every step: a take started is money spent, and must never be started again after a crash.
-      await save({ plan: plan as never, state: state as never, reelId });
+      await prisma.shotPlan.updateMany({ where: lease, data: { plan: plan as never, state: state as never, reelId } });
       if (out.status) { status = out.status; waitingFor = out.waitingFor ?? null; }
       if (out.delayMs) delayMs = out.delayMs;
       if (out.status || out.delayMs || step.kind === "assemble") break;
     }
     await save({ status, waitingFor, nextRunAt: new Date(Date.now() + delayMs), leaseToken: null, leaseUntil: null, error: null });
   } catch (error) {
+    if (error === interrupted) return true;
     const message = (error instanceof Error ? error.message : String(error)).slice(0, 300);
     deps.log?.(`shot-plan ${row.id}: ${message}`);
     // A step that failed is tried once more a minute later; failing the same way again stops the plan for the owner.
     const again = row.error === message;
     await save({ error: message, ...(again ? { status: "failed" } : {}), nextRunAt: new Date(Date.now() + 60_000), leaseToken: null, leaseUntil: null });
+  } finally {
+    // Stop leaves the lease intact so an already submitted step can save its receipt.
+    await prisma.shotPlan.updateMany({ where: { ...lease, status: "stopped" }, data: { leaseToken: null, leaseUntil: null } });
   }
   return true;
 }

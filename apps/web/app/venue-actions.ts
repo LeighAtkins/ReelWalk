@@ -2,7 +2,7 @@
 
 import { revalidatePath } from "next/cache";
 import { z } from "zod";
-import { buildVenueReel, captionForVenue, venueDetailsSchema, venueVibeById, songMapFields } from "@reelwalk/core";
+import { isEquirect, buildVenueReel, captionForVenue, venueDetailsSchema, venueVibeById, songMapFields } from "@reelwalk/core";
 import { prisma } from "@reelwalk/db";
 import type { LibraryAsset } from "@/lib/library";
 import { isStockConfigured, searchStock, type StockVideo } from "@/lib/stock";
@@ -34,8 +34,9 @@ export async function createVenueReel(input: VenueRequest): Promise<{ id: string
   const user = await getCurrentUser();
   const assets = await prisma.mediaAsset.findMany({
     where: { ...mediaScope(user.workspaceId), id: { in: assetIds }, kind: { in: ["VIDEO", "IMAGE"] } },
-    select: { id: true, kind: true, durationMs: true, attribution: true },
+    select: { id: true, kind: true, durationMs: true, width: true, height: true, attribution: true },
   });
+  if (assets.length !== new Set(assetIds).size || assets.some(asset => asset.kind === "IMAGE" && isEquirect(asset.width, asset.height))) return { error: "Choose available regular photos or videos." };
   const byId = new Map(assets.map((asset) => [asset.id, asset]));
   const clips = assetIds.flatMap((id) => {
     const asset = byId.get(id);

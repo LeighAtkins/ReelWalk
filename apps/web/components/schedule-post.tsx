@@ -1,9 +1,11 @@
 "use client";
 
 import Link from "next/link";
+import { useDeliveryDraft } from "./export-delivery-panel";
 import { useEffect, useState } from "react";
 import { defaultScheduleLocal, instagramAudioLabel, SCHEDULE_MAX_AHEAD_DAYS, toZonedLocal, type InstagramAudioChoice } from "@reelwalk/core";
 import { schedulePost } from "@/app/scheduled-actions";
+import { useDeliveryIntent } from "./use-delivery-intent";
 import { CalendarIcon } from "./icons";
 
 const longTime = new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
@@ -32,6 +34,7 @@ export function SchedulePost({
   /** The render checks' block reasons (ADR 0071); the form then schedules anyway, logged. */
   blocked?: string[] | null;
 }) {
+  const draft = useDeliveryDraft();
   const [open, setOpen] = useState(false);
   const [refused, setRefused] = useState<string[] | null>(null);
   const stop = refused ?? (blocked && blocked.length ? blocked : null);
@@ -58,19 +61,32 @@ export function SchedulePost({
     });
   }, [open, local]);
 
-  async function submit(confirmSpacing: boolean) {
+  const request = useDeliveryIntent(jobId, "schedule", schedulePost, saved => {
+    setOpen(true);
+    if (saved) { setLocal(saved.local); setZone(saved.timeZone); }
     setState({ step: "saving" });
-    const result = await schedulePost({ jobId, local, timeZone: zone, audio, aiGenerated, story, confirmSpacing, postAnyway: stop !== null }).catch(() => ({ ok: false as const, error: "Could not reach ReelWalk. Try again." }));
+  }, (result, submitted) => {
     if (!result.ok && "blocked" in result && result.blocked?.length) {
       setRefused(result.blocked);
       setState({ step: "idle" });
     } else if (result.ok) {
-      setState({ step: "done", id: result.id, publishAt: new Date(result.publishAt), sound: audio ? instagramAudioLabel(audio) : null, storyId: result.storyId, storyError: result.storyError });
+      setState({ step: "done", id: result.id, publishAt: new Date(result.publishAt), sound: submitted.audio ? instagramAudioLabel(submitted.audio as InstagramAudioChoice) : null, storyId: result.storyId, storyError: result.storyError });
     } else if ("spacing" in result && result.spacing) {
       setState({ step: "spacing", warning: result.error });
     } else {
       setState({ step: "error", error: result.error });
     }
+  }, () => setState({ step: "error", error: "Could not confirm the scheduled time. Retry to check the same request." }));
+
+  function submit(confirmSpacing: boolean) {
+    return request.run(async () => {
+      const caption = await draft?.flush();
+      if (caption === null) {
+        setState({ step: "error", error: "Save your caption before scheduling." });
+        return null;
+      }
+      return { caption, jobId, local, timeZone: zone, audio, aiGenerated, story, confirmSpacing, postAnyway: stop !== null };
+    });
   }
 
   if (state.step === "done") {
@@ -119,6 +135,7 @@ export function SchedulePost({
         <input
           className="text-input"
           type="datetime-local"
+          disabled={state.step === "saving" || request.unresolved}
           required
           value={local}
           min={bounds?.min}
@@ -146,7 +163,7 @@ export function SchedulePost({
         </p>
       ) : null}
       <div className="field-row">
-        <button className="btn btn-quiet" type="button" onClick={() => setOpen(false)}>
+        <button className="btn btn-quiet" type="button" disabled={state.step === "saving" || request.unresolved} onClick={() => setOpen(false)}>
           Not now
         </button>
         {state.step === "spacing" ? (
@@ -155,7 +172,7 @@ export function SchedulePost({
           </button>
         ) : (
           <button className={stop ? "btn btn-quiet" : "btn btn-signal"} type="submit" disabled={!local || state.step === "saving"} data-testid="schedule-submit" data-anyway={stop ? "true" : undefined}>
-            {state.step === "saving" ? "Scheduling…" : stop ? "Schedule anyway" : "Schedule post"}
+            {state.step === "saving" ? `Scheduling for ${local.replace("T", " ")}` : request.unresolved ? "Retry schedule request" : stop ? "Schedule anyway" : "Schedule post"}
           </button>
         )}
       </div>

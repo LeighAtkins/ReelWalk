@@ -123,10 +123,23 @@ export async function probe(file: File): Promise<Probe | null> {
 }
 
 /** PUTs a body to a presigned URL; resolves with the ETag storage returns. */
-function put(url: string, body: Blob, contentType: string | null, onProgress?: (fraction: number) => void): Promise<string | null> {
+function put(url: string, body: Blob, contentType: string | null, onProgress?: (fraction: number) => void, signal?: AbortSignal): Promise<string | null> {
   return new Promise((resolve, reject) => {
+    signal?.throwIfAborted();
     const request = new XMLHttpRequest();
+    let timer: ReturnType<typeof setTimeout>;
+    let stalled = false;
+    const abort = () => request.abort();
+    const reset = () => {
+      clearTimeout(timer);
+      timer = setTimeout(() => { stalled = true; request.abort(); }, 60_000);
+    };
+    signal?.addEventListener("abort", abort, { once: true });
+    request.onabort = () => reject(stalled ? new Error("Upload stalled. Check your connection.") : new DOMException("Upload cancelled.", "AbortError"));
+    request.onloadend = () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); };
+    reset();
     request.upload.onprogress = (event) => {
+      reset();
       if (event.lengthComputable) onProgress?.(event.loaded / event.total);
     };
     request.onload = () =>
@@ -218,7 +231,7 @@ async function withRetry<T>(work: () => Promise<T>, attempts = 4): Promise<T> {
     try {
       return await work();
     } catch (error) {
-      if (attempt >= attempts) throw error;
+      if ((error instanceof DOMException && error.name === "AbortError") || attempt >= attempts) throw error;
       await new Promise((resolve) => setTimeout(resolve, delay));
       delay *= 3;
     }
@@ -230,7 +243,12 @@ async function putParts(
   file: File,
   multipart: { uploadId: string; partBytes: number; partUrls: string[] },
   onProgress: (fraction: number) => void,
+  signal?: AbortSignal,
 ): Promise<{ partNumber: number; etag: string }[]> {
+  const siblings = new AbortController();
+  const abort = () => siblings.abort();
+  signal?.throwIfAborted();
+  signal?.addEventListener("abort", abort, { once: true });
   const { partBytes, partUrls } = multipart;
   const sent = new Array<number>(partUrls.length).fill(0);
   const report = () => onProgress(sent.reduce((sum, bytes) => sum + bytes, 0) / file.size);
@@ -245,17 +263,18 @@ async function putParts(
         return put(partUrls[index], body, null, (fraction) => {
           sent[index] = fraction * body.size;
           report();
-        });
+        }, siblings.signal);
       });
       if (!etag) throw new Error("Storage did not confirm part of the upload.");
       parts[index] = { partNumber: index + 1, etag };
     }
   };
-  await Promise.all(Array.from({ length: Math.min(3, partUrls.length) }, worker));
+  try { await Promise.all(Array.from({ length: Math.min(3, partUrls.length) }, worker)); }
+  finally { siblings.abort(); signal?.removeEventListener("abort", abort); }
   return parts;
 }
 
-export async function uploadFile(original: File, onProgress: (fraction: number) => void, options: { shrink?: boolean } = {}): Promise<LibraryAsset> {
+export async function uploadFile(original: File, onProgress: (fraction: number) => void, options: { signal?: AbortSignal; shrink?: boolean; purpose?: "reference"; sourceUrl?: string } = {}): Promise<LibraryAsset> {
   // A 4K phone clip is shrunk to 1080 on the phone first (ADR 0024): the first
   // part of the bar is the shrink (which takes longer than sending the result), the rest the upload. The original's name is kept.
   // Walk the block (ADR 0093) keeps the original: its 9:16 crop of a landscape drone frame needs the full 4K.
@@ -267,12 +286,14 @@ export async function uploadFile(original: File, onProgress: (fraction: number) 
   if (!info) throw new Error(`${file.name} is not a supported photo, video or audio file.`);
   const { beat, songMap } = info.kind === "AUDIO" ? await detectTempo(file) : { beat: null, songMap: null };
 
+  options.signal?.throwIfAborted();
   const ticket = await withRetry(() =>
     createUpload({
       fileName: file.name,
       contentType: file.type,
       sizeBytes: file.size,
       withThumbnail: info.thumb !== null,
+      purpose: options.purpose,
     }),
   );
   if (!ticket.ok) throw new Error(ticket.error);
@@ -280,7 +301,7 @@ export async function uploadFile(original: File, onProgress: (fraction: number) 
   if (ticket.multipart) {
     const multipart = ticket.multipart;
     try {
-      const parts = await putParts(file, multipart, report);
+      const parts = await putParts(file, multipart, report, options.signal);
       const completed = await withRetry(() => completeUpload({ objectKey: ticket.objectKey, uploadId: multipart.uploadId, parts }));
       if (!completed.ok) throw new Error(completed.error);
     } catch (error) {
@@ -289,14 +310,16 @@ export async function uploadFile(original: File, onProgress: (fraction: number) 
     }
   } else if (ticket.uploadUrl) {
     const uploadUrl = ticket.uploadUrl;
-    await withRetry(() => put(uploadUrl, file, ticket.contentType, report));
+    await withRetry(() => put(uploadUrl, file, ticket.contentType, report, options.signal));
   }
-  if (ticket.thumbUrl && info.thumb) await put(ticket.thumbUrl, info.thumb, "image/jpeg").catch(() => undefined);
+  if (ticket.thumbUrl && info.thumb) await put(ticket.thumbUrl, info.thumb, "image/jpeg", undefined, options.signal).catch(() => undefined);
 
   // Safe to repeat: the asset row is keyed by its object key.
+  options.signal?.throwIfAborted();
   const confirmed = await withRetry(() => confirmUpload({
     objectKey: ticket.objectKey,
     thumbKey: ticket.thumbKey,
+    sourceUrl: options.sourceUrl,
     fileName: original.name,
     durationMs: info.durationMs,
     width: info.width,

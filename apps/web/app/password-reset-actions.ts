@@ -94,7 +94,11 @@ const resetSchema = z.object({
 
 export async function resetPassword(formData: FormData): Promise<void> {
   const parsed = resetSchema.safeParse({ token: formData.get("token"), password: formData.get("password") });
-  if (!parsed.success) redirect("/forgot?error=expired");
+  if (!parsed.success) {
+    const token = formData.get("token");
+    if (typeof token !== "string" || !/^[A-Za-z0-9_-]+$/.test(token)) redirect("/forgot?error=expired");
+    redirect(`/reset/${token}?error=password`);
+  }
   const reset = await openPasswordReset(parsed.data.token);
   if (!reset) redirect("/forgot?error=expired");
 
@@ -114,5 +118,5 @@ export async function resetPassword(formData: FormData): Promise<void> {
   if (!used) redirect("/forgot?error=expired");
 
   await createSession(reset.userId);
-  redirect("/account?saved=password");
+  redirect("/account?saved=password#password");
 }

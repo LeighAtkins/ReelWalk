@@ -50,7 +50,7 @@ export async function requestCampaignReview(form: FormData) {
   const id = text(form, "campaignId");
   if (!safeId(id)) redirect("/campaigns");
   let token: string;
-  try { token = await createCampaignReview(user, id, text(form, "outputId"), text(form, "exportId")); }
+  try { token = await createCampaignReview(user, id, text(form, "outputId"), text(form, "exportId"), text(form, "expectedReviewId")); }
   catch (error) { redirect(`/campaigns/${id}?error=${encodeURIComponent(errorMessage(error))}`); }
   revalidatePath(`/campaigns/${id}`);
   redirect(`/campaign-review/${token}`);
@@ -68,8 +68,12 @@ export async function revokeReview(form: FormData) {
 export async function respondReview(form: FormData) {
   const token = text(form, "token");
   if (!/^[A-Za-z0-9_-]{32}$/.test(token)) redirect("/campaigns");
+  if (!text(form, "name").trim()) return { error: "Enter your name.", field: "name" as const };
+  if (text(form, "name").trim().length > 80) return { error: "Use at most 80 characters for your name.", field: "name" as const };
+  if (text(form, "message").trim().length > 1200) return { error: "Use at most 1200 characters for the comment.", field: "comment" as const };
+  if (text(form, "decision") !== "approve" && !text(form, "message").trim()) return { error: "Describe the change you want.", field: "comment" as const };
   try { await respondCampaignReview(token, { requestKey: text(form, "requestKey"), name: text(form, "name"), message: text(form, "message"), approve: text(form, "decision") === "approve" }); }
-  catch (error) { redirect(`/campaign-review/${token}?error=${encodeURIComponent(errorMessage(error))}`); }
+  catch (error) { return { error: errorMessage(error), field: "form" as const }; }
   revalidatePath(`/campaign-review/${token}`);
   redirect(`/campaign-review/${token}?saved=1`);
 }

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { shotPlanSchema, type Gray, type PlanState } from "@reelwalk/core";
-import { measureTake, refreshTakes, runPlanStep, type PlanDeps } from "../src/shot-plans";
+import { PlanInterrupted, processShotPlans, measureTake, refreshTakes, runPlanStep, type PlanDeps } from "../src/shot-plans";
 
 const W = 72, H = 128;
 /** A textured picture (0..255, as the motion code reads grey frames) shifted by (dx, dy) px and scaled about the centre: a synthetic camera move. */
@@ -125,4 +125,98 @@ describe("refreshTakes", () => {
       expect.objectContaining({ aiShotId: "b", status: "failed", credits: 0 }),
     ]);
   });
+});
+
+const db = vi.hoisted(() => ({ findFirst: vi.fn(), updateMany: vi.fn(), findUniqueOrThrow: vi.fn() }));
+const presenter = vi.hoisted(() => ({ findFirst: vi.fn() }));
+const media = vi.hoisted(() => ({ findFirst: vi.fn(), findUnique: vi.fn(), upsert: vi.fn() }));
+vi.mock("@reelwalk/db", () => ({ prisma: { shotPlan: db, mediaAsset: media, presenter } }));
+
+it.each(["take", "keyframe"])("retains the %s receipt after Stop and starts no further paid work", async kind => {
+  let status = "running";
+  const unfinished = structuredClone(plan);
+  if (kind === "keyframe") {
+    delete unfinished.shots[0].start.assetId;
+    delete unfinished.shots[0].end.assetId;
+  }
+  db.findFirst.mockImplementation(async () => status === "running" ? { id: row.id } : null);
+  db.findUniqueOrThrow.mockResolvedValue({ ...row, plan: unfinished, state: empty });
+  db.updateMany.mockClear();
+  db.updateMany.mockImplementation(async ({ where, data }) => {
+    if (where.status && where.status !== status) return { count: 0 };
+    if (data.status) status = data.status;
+    return { count: 1 };
+  });
+  const deps = fakes({
+    startTake: vi.fn(async () => { status = "stopped"; return { id: "paid", credits: 2 }; }),
+    makeKeyframe: vi.fn(async () => { status = "stopped"; return "paid-frame"; }),
+  });
+  expect(await processShotPlans(deps)).toBe(true);
+  expect(status).toBe("stopped");
+  expect(deps.startTake).toHaveBeenCalledTimes(kind === "take" ? 1 : 0);
+  expect(deps.makeKeyframe).toHaveBeenCalledTimes(kind === "keyframe" ? 1 : 0);
+  const receipt = db.updateMany.mock.calls.map(([call]) => call.data).find(data => data.plan);
+  if (kind === "take") expect(receipt.state.shots.hall.takes[0]).toMatchObject({ aiShotId: "paid", credits: 2 });
+  else expect(receipt.plan.shots[0].start.assetId).toBe("paid-frame");
+});
+
+vi.mock("@/lib/ai-video", () => ({ createAiGeneration: vi.fn() }));
+vi.mock("@/lib/shot-plans", () => ({ takeRequestId: vi.fn() }));
+vi.mock("../src/ai-frames", () => ({ decodeFrame: vi.fn(async () => Buffer.from("reference")) }));
+const images = vi.hoisted(() => ({ keyframe: vi.fn(), judgeContinuity: vi.fn(), locate: vi.fn(), compare: vi.fn(), refine: vi.fn() }));
+vi.mock("../src/identity", async importOriginal => ({
+  ...await importOriginal<typeof import("../src/identity")>(),
+  cropFacePng: async () => Buffer.from("crop"),
+}));
+vi.mock("../src/vertex-images", async importOriginal => {
+  const { VertexImages } = await importOriginal<typeof import("../src/vertex-images")>();
+  return { VertexImages: class extends VertexImages {
+    keyframe = images.keyframe;
+    judgeContinuity = images.judgeContinuity;
+    locateFace = images.locate;
+    refineFace = images.refine;
+    constructor() { super(); Object.assign(this, { generate: images.compare }); }
+  } };
+});
+
+it("keeps an interrupted End still in Media and skips the paid continuity check", async () => {
+  const { shotPlanDeps } = await import("../src/shot-plans-deps");
+  let running = true;
+  media.findUnique.mockResolvedValue({ objectKey: "start.jpg", kind: "IMAGE" });
+  images.keyframe.mockImplementation(async () => {
+    running = false;
+    return { bytesBase64Encoded: "ZW5k", mimeType: "image/jpeg" };
+  });
+  const storage = { config: {}, send: vi.fn() };
+  const deps = shotPlanDeps(storage as never, "bucket", vi.fn());
+  await expect(deps.makeKeyframe({ user: row.createdBy, planId: row.id, plan, shot: plan.shots[0], end: "end", presenterId: null },
+    async () => { if (!running) throw new PlanInterrupted("stopped"); })).rejects.toThrow("stopped");
+  expect(images.keyframe).toHaveBeenCalledTimes(1);
+  expect(images.judgeContinuity).not.toHaveBeenCalled();
+  expect(storage.send).toHaveBeenCalledTimes(1);
+  expect(media.upsert).toHaveBeenCalledWith(expect.objectContaining({
+    create: expect.objectContaining({ workspaceId: row.workspaceId, fileName: expect.stringContaining("Unreviewed keyframe") }),
+  }));
+});
+
+it("stops between face location and identity comparison without refining or remaking the frame", async () => {
+  const { shotPlanDeps } = await import("../src/shot-plans-deps");
+  const stopped = new PlanInterrupted("stopped");
+  let running = true;
+  presenter.findFirst.mockResolvedValue({ fullBodyAssetId: "body", faceCropKey: "face.png" });
+  media.findFirst.mockResolvedValue({ objectKey: "body.png" });
+  images.keyframe.mockClear().mockResolvedValue({ bytesBase64Encoded: "c3RpbGw=", mimeType: "image/jpeg" });
+  images.locate.mockImplementation(async () => {
+    running = false;
+    return { box: [100, 100, 300, 350], landmarks: {} };
+  });
+  const storage = { config: {}, send: vi.fn() };
+  const deps = shotPlanDeps(storage as never, "bucket", vi.fn());
+  await expect(deps.makeKeyframe({ user: row.createdBy, planId: row.id, plan, shot: plan.shots[0], end: "start", presenterId: "kit" },
+    async () => { if (!running) throw stopped; })).rejects.toBe(stopped);
+  expect(images.locate).toHaveBeenCalledTimes(1);
+  expect(images.compare).not.toHaveBeenCalled();
+  expect(images.refine).not.toHaveBeenCalled();
+  expect(images.keyframe).toHaveBeenCalledTimes(1);
+  expect(storage.send).toHaveBeenCalledTimes(1);
 });

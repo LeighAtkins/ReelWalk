@@ -1,3 +1,4 @@
+import { prisma } from "@reelwalk/db";
 import { aiOffResponse } from "@/lib/ai-gate";
 import { getSessionUser } from "@/lib/auth";
 import { listStyleReferences, startStyleReference } from "@/lib/style-references";
@@ -23,7 +24,12 @@ export async function POST(request: Request) {
   if (!user) return Response.json({ ok: false, message: "You were signed out. Sign in again." }, { status: 401 });
   // Reading the titles is a model request: a workspace with AI off cannot start one.
   { const off = await aiOffResponse(user.workspaceId); if (off) return off; }
-  const body = (await request.json().catch(() => null)) as { mediaAssetId?: unknown; sourceUrl?: unknown; title?: unknown } | null;
+  const body = (await request.json().catch(() => null)) as { referenceId?: unknown; mediaAssetId?: unknown; sourceUrl?: unknown; title?: unknown } | null;
+  if (typeof body?.referenceId === "string") {
+    const saved = await prisma.styleReference.findFirst({ where: { id: body.referenceId, workspaceId: user.workspaceId }, select: { mediaAssetId: true } });
+    if (!saved) return Response.json({ ok: false, message: "Reference unavailable." }, { status: 404 });
+    body.mediaAssetId = saved.mediaAssetId;
+  }
   if (typeof body?.mediaAssetId !== "string" || !body.mediaAssetId || body.mediaAssetId.length > 64) {
     return Response.json({ ok: false, message: "Upload the reel's video first." }, { status: 400 });
   }

@@ -26,14 +26,18 @@ import { retryBlockedReason, storageBlockedReason } from "@/lib/quotas";
 import { ensureWorkerRunning } from "@/lib/render-capacity";
 import { flushOutbox, queueRenderJob, renderRouteFor } from "@/lib/render-jobs";
 import { abortMultipartUpload, completeMultipartUpload, headObject, presignUpload, startMultipartUpload, UPLOAD_PART_BYTES } from "@/lib/storage";
+import { referenceUploadData } from "@/lib/media-scope";
+import { cleanSourceUrl } from "@/lib/style-references";
+import { getSessionUser } from "@/lib/auth";
 import { getCurrentUser, mediaScope } from "@/lib/workspace";
 import { appUrl } from "@/lib/app-url";
 import { queueReelExport, type ExportResult as QueuedExportResult } from "@/lib/export-reel";
 
 // ── Reels ───────────────────────────────────────────────────────
 
-export async function createReel(): Promise<{ id: string }> {
+export async function createReel(options: { workspaceId?: string } = {}): Promise<{ id: string }> {
   const user = await getCurrentUser();
+  if (options.workspaceId !== undefined && options.workspaceId !== user.workspaceId) throw new Error("Your active studio changed in another tab. Refresh before creating a reel.");
   const count = await prisma.reel.count({ where: { workspaceId: user.workspaceId } });
   const reel = await prisma.reel.create({
     data: { workspaceId: user.workspaceId, title: `Reel ${count + 1}`, timeline: emptyTimeline() },
@@ -47,8 +51,9 @@ export async function createReel(): Promise<{ id: string }> {
  * viewing order, sweeps towards the windows, the floor plan, room names, and
  * music with cuts on the beat when the library has a song.
  */
-export async function createReelFromTour(input: { tourId: string; vibeId?: string }): Promise<{ id: string } | { error: string }> {
+export async function createReelFromTour(input: { workspaceId?: string; tourId: string; vibeId?: string }): Promise<{ id: string } | { error: string }> {
   const user = await getCurrentUser();
+  if (input.workspaceId !== undefined && input.workspaceId !== user.workspaceId) return { error: "Your active studio changed in another tab. Refresh before creating a reel." };
   const tour = await prisma.tour.findFirst({ where: { id: input.tourId, workspaceId: user.workspaceId }, include: { media: true } });
   if (!tour) return { error: "That tour no longer exists." };
 
@@ -123,12 +128,15 @@ export async function readyPreviews(input: { ids: string[] }): Promise<{ id: str
   return (await toLibraryAssets(assets)).map(asset => ({ id: asset.id, url: asset.url }));
 }
 
-export async function saveCaption(input: { id: string; caption: string }): Promise<{ ok: boolean }> {
+export async function saveCaption(input: { id: string; caption: string; expectedCaption?: string }): Promise<{ ok: boolean; reason?: "length" | "conflict" | "signed-out" }> {
   const caption = z.string().max(5000).safeParse(input.caption);
-  if (!caption.success) return { ok: false };
-  const user = await getCurrentUser();
-  const updated = await prisma.reel.updateMany({ where: { id: input.id, workspaceId: user.workspaceId }, data: { caption: caption.data } });
-  return { ok: updated.count === 1 };
+  if (!caption.success) return { ok: false, reason: "length" };
+  const user = await getSessionUser();
+  if (!user) return { ok: false, reason: "signed-out" };
+  const updated = await prisma.reel.updateMany({ where: { id: input.id, workspaceId: user.workspaceId, caption: input.expectedCaption }, data: { caption: caption.data } });
+  if (updated.count) return { ok: true };
+  const current = await prisma.reel.findFirst({ where: { id: input.id, workspaceId: user.workspaceId }, select: { caption: true } });
+  return current?.caption === caption.data ? { ok: true } : { ok: false, reason: "conflict" };
 }
 
 export async function deleteReel(formData: FormData): Promise<void> {
@@ -144,12 +152,13 @@ export async function deleteReel(formData: FormData): Promise<void> {
  */
 export async function setShareLink(input: { id: string; enabled: boolean }): Promise<{ url: string | null }> {
   const user = await getCurrentUser();
-  const reel = await prisma.reel.findFirst({ where: { id: input.id, workspaceId: user.workspaceId }, select: { shareToken: true } });
-  if (!reel) return { url: null };
-  const shareToken = input.enabled ? (reel.shareToken ?? randomBytes(12).toString("base64url")) : null;
-  if (shareToken !== reel.shareToken) {
-    await prisma.reel.updateMany({ where: { id: input.id, workspaceId: user.workspaceId }, data: { shareToken } });
-  }
+  const where = { id: input.id, workspaceId: user.workspaceId };
+  await prisma.reel.updateMany({
+    where: input.enabled ? { ...where, shareToken: null } : where,
+    data: { shareToken: input.enabled ? randomBytes(12).toString("base64url") : null },
+  });
+  const reel = await prisma.reel.findFirst({ where, select: { shareToken: true } });
+  const shareToken = reel?.shareToken;
   revalidatePath(`/reels/${input.id}/export`);
   return { url: shareToken ? `${await appUrl()}/r/${shareToken}` : null };
 }
@@ -157,9 +166,9 @@ export async function setShareLink(input: { id: string; enabled: boolean }): Pro
 export type ExportResult = QueuedExportResult;
 
 /** Queues the reel's export (`queueReelExport`) and opens the export screen. */
-export async function exportReel(input: { id: string }): Promise<ExportResult> {
+export async function exportReel(input: { id: string; expectedRevision?: number }): Promise<ExportResult> {
   const user = await getCurrentUser();
-  const result = await queueReelExport(user, input.id);
+  const result = await queueReelExport(user, input.id, { revision: input.expectedRevision });
   if (!result.ok) return result;
   revalidatePath("/exports");
   redirect(`/reels/${input.id}/export`);
@@ -209,6 +218,7 @@ const uploadRequestSchema = z.object({
   contentType: z.string().max(100),
   sizeBytes: z.number().int().positive(),
   withThumbnail: z.boolean(),
+  purpose: z.literal("reference").optional(),
 });
 
 export type UploadTicket =
@@ -243,7 +253,9 @@ export async function createUpload(input: z.input<typeof uploadRequestSchema>): 
   const user = await getCurrentUser();
   const full = await storageBlockedReason(user.workspaceId, sizeBytes, fileName);
   if (full) return { ok: false, error: full };
-  const objectKey = uploadKeyFor(user.workspaceId, randomUUID(), resolved.extension);
+  const reference = parsed.data.purpose === "reference";
+  if (reference && resolved.kind !== "VIDEO") return { ok: false, error: "Choose a video for the style reference." };
+  const objectKey = uploadKeyFor(user.workspaceId, reference ? `references/${randomUUID()}` : randomUUID(), resolved.extension);
   const thumbKey = withThumbnail && resolved.kind !== "AUDIO" ? thumbKeyFor(objectKey) : null;
   const multipart = sizeBytes > MULTIPART_FROM_BYTES;
   const [uploadUrl, parts, thumbUrl] = await Promise.all([
@@ -292,6 +304,7 @@ export async function abortUpload(input: { objectKey: string; uploadId: string }
 }
 
 const confirmSchema = z.object({
+  sourceUrl: z.string().optional(),
   objectKey: z.string().min(1),
   thumbKey: z.string().nullable(),
   fileName: z.string().min(1).max(200),
@@ -318,21 +331,28 @@ export async function confirmUpload(input: z.input<typeof confirmSchema>): Promi
   const user = await getCurrentUser();
   if (!data.objectKey.startsWith(`uploads/${user.workspaceId}/`)) return { ok: false, error: "This upload belongs to another workspace." };
 
+  const findConfirmed = () => prisma.mediaAsset.findFirst({ where: { workspaceId: user.workspaceId, objectKey: data.objectKey } });
+  const existing = await findConfirmed();
+  if (existing) return { ok: true, asset: await toLibraryAsset(existing) };
   const head = await headObject(data.objectKey);
   if (!head) return { ok: false, error: `${data.fileName} did not reach storage. Try again.` };
   const resolved = resolveUploadType(head.contentType, data.objectKey);
   if (!resolved) return { ok: false, error: `${data.fileName} is not a supported file.` };
   // The size declared up front is the client's word; this is what arrived.
   const full = await storageBlockedReason(user.workspaceId, head.sizeBytes, data.fileName);
-  if (full) return { ok: false, error: full };
+  if (full) {
+    const confirmed = await findConfirmed();
+    return confirmed ? { ok: true, asset: await toLibraryAsset(confirmed) } : { ok: false, error: full };
+  }
   const thumbKey = data.thumbKey && data.thumbKey === thumbKeyFor(data.objectKey) && (await headObject(data.thumbKey)) ? data.thumbKey : null;
 
-  const asset = await prisma.mediaAsset.upsert({
+  const upsert = (client: Pick<typeof prisma, "mediaAsset">) => client.mediaAsset.upsert({
     where: { objectKey: data.objectKey },
     update: {},
     create: {
       workspaceId: user.workspaceId,
       kind: resolved.kind,
+      ...referenceUploadData(user.workspaceId, data.objectKey, data.fileName.replace(/\.[^.]+$/, ""), cleanSourceUrl(data.sourceUrl)),
       objectKey: data.objectKey,
       thumbKey,
       contentType: resolved.contentType,
@@ -352,16 +372,24 @@ export async function confirmUpload(input: z.input<typeof confirmSchema>): Promi
   // for seconds on every clip change. A worker makes a 720p rendition; the
   // editor switches to it on the next load. The job goes through the same
   // queue and outbox as an export.
-  if (asset.kind === "VIDEO" && !asset.previewKey) {
-    const route = renderRouteFor(user.workspaceId);
-    await prisma.$transaction(async (tx) => {
+  const preview = resolved.kind === "VIDEO" && !data.objectKey.startsWith(`uploads/${user.workspaceId}/references/`);
+  if (!preview) return { ok: true, asset: await toLibraryAsset(await upsert(prisma)) };
+  const route = renderRouteFor(user.workspaceId);
+  const asset = await prisma.$transaction(async tx => {
+    const asset = await upsert(tx);
+    await tx.$queryRaw`SELECT id FROM "MediaAsset" WHERE id = ${asset.id} FOR UPDATE`;
+    const existingJob = await tx.renderJob.findFirst({
+      where: { mediaAssetId: asset.id, kind: "PREVIEW", status: { not: "FAILED" } }, select: { id: true },
+    });
+    if (!asset.previewKey && !existingJob) {
       const job = await tx.renderJob.create({
         data: { route, workspaceId: user.workspaceId, createdById: user.id, mediaAssetId: asset.id, kind: "PREVIEW", caption: data.fileName },
       });
       await queueRenderJob(tx, job);
-    });
-    await flushOutbox();
-    await ensureWorkerRunning(route);
-  }
+    }
+    return asset;
+  });
+  await flushOutbox();
+  await ensureWorkerRunning(route);
   return { ok: true, asset: await toLibraryAsset(asset) };
 }

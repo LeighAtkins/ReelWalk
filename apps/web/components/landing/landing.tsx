@@ -1,3 +1,4 @@
+import { Sample } from "./sample";
 import Link from "next/link";
 import { formatCharge, PLANS, taxNote, type Currency } from "@reelwalk/core";
 import { CurrencyScope, InCurrency } from "@/components/currency";
@@ -15,10 +16,7 @@ export const INSTAGRAM_URL = "https://www.instagram.com/reelwalking";
 /**
  * What a signed-out visitor sees at /: a marketing page for real-estate
  * photographers who shoot several listings a day and edit none of them.
- * Server-rendered, no script beyond the image fallback: the pricing switch
- * is CSS, the only motion is the first sample reel playing. The page is the
- * app's own visual system (globals.css): the same navy, type and controls,
- * so the drawn screens (mocks.tsx) sit in it rather than on it.
+ * Samples load on demand and use the native playback controls.
  */
 export function Landing({
   samples,
@@ -39,7 +37,7 @@ export function Landing({
     <CurrencyScope className={styles.page} resolution={currency} offered={offered}>
       <SiteHeader attribution={attribution} />
 
-      <main className={styles.main}>
+      <main id="main-content" tabIndex={-1} className={styles.main}>
         <section className={styles.hero} aria-labelledby="hero-title">
           <h1 id="hero-title" data-testid="hero-title">
             Listing reels, made between shoots.
@@ -293,8 +291,7 @@ export function SiteFooter() {
  * that the editing is (ADR 0085). Each is labelled by what it shows ("From 9
  * phone clips", "Cut to the beat"), not by the listing. A sample with an
  * image of its raw clips gets a "Your clips / Your reel" switch: two radios
- * and a :has() rule, like the pricing switch, so no script runs. The first
- * plays on its own, muted; the others wait with their poster and controls.
+ * and a :has() rule, like the pricing switch. A visitor starts playback from the poster.
  * With no SAMPLE_REEL_URL set, one frame shows a still from a reel instead,
  * so the hero is finished either way.
  */
@@ -313,45 +310,8 @@ function SampleReels({ samples }: { samples: SampleReel[] }) {
       </div>
       <figcaption className={styles.samplesCaption}>
         <strong>Made with ReelWalk.</strong>{" "}
-        {count > 0 ? "Finished reels, as they came out of the export, nothing edited elsewhere. Sound is off." : "A frame from a finished listing reel."}
+        {count > 0 ? "Finished reels, as they came out of the export, nothing edited elsewhere. Press play to hear the beat cuts." : "A frame from a finished listing reel."}
       </figcaption>
     </figure>
-  );
-}
-
-function Sample({ sample, index }: { sample: SampleReel; index: number }) {
-  const name = `sample-${index}-view`;
-  return (
-    <div className={styles.sample} data-testid="sample-reel">
-      {sample.label ? <p className={styles.sampleLabel}>{sample.label}</p> : null}
-      <div className={styles.phone}>
-        <video
-          src={sample.src}
-          poster={sample.poster ?? undefined}
-          autoPlay
-          muted
-          loop
-          playsInline
-          preload="auto"
-          aria-label={sample.label ? `Sample reel: ${sample.label}` : `Sample reel ${index + 1}`}
-        />
-        {sample.raw ? (
-          <img className={styles.raw} src={sample.raw} alt="The phone clips this reel was cut from, as they were shot" loading="lazy" />
-        ) : null}
-      </div>
-      {sample.raw ? (
-        <fieldset className={styles.sampleSwitch}>
-          <legend className="visually-hidden">Show the raw clips or the finished reel</legend>
-          <label>
-            <input type="radio" name={name} value="raw" />
-            <span>Your clips</span>
-          </label>
-          <label>
-            <input type="radio" name={name} value="reel" defaultChecked />
-            <span>Your reel</span>
-          </label>
-        </fieldset>
-      ) : null}
-    </div>
   );
 }

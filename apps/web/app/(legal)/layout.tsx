@@ -5,14 +5,14 @@ import { SUPPORT_EMAIL } from "@/lib/email";
 /** Public pages: privacy, terms, data deletion (linked from the Meta app settings), and the free guide. */
 export default function LegalLayout({ children }: { children: React.ReactNode }) {
   return (
-    <main className="legal">
+    <div className="legal">
       <header className="share-head">
         <Link href="/" className="brand">
           <BrandMark />
           ReelWalk
         </Link>
       </header>
-      {children}
+      <main id="main-content" tabIndex={-1}>{children}</main>
       <footer className="muted small" style={{ marginTop: 32 }}>
         <Link href="/privacy" className="link">
           Privacy
@@ -30,6 +30,6 @@ export default function LegalLayout({ children }: { children: React.ReactNode })
           Contact
         </a>
       </footer>
-    </main>
+    </div>
   );
 }

@@ -27,6 +27,7 @@ export const shotBuilderDraftSchema = z.object({
   reviewedPair: z.object({ pairId: z.string().uuid(), inputKey: z.string().max(6000), startAssetId: z.string().max(128), endAssetId: z.string().max(128) }).strict().optional(),
 }).strict();
 
-export function shotBuilderRecoveryKey(reelId?: string, clipId?: string): string {
+export function shotBuilderRecoveryKey(reelId?: string, clipId?: string, workspaceId?: string, userId?: string): string {
+  if (!reelId && workspaceId && userId) return `shot-builder:${encodeURIComponent(workspaceId)}:${encodeURIComponent(userId)}:library:new`;
   return `shot-builder:${reelId ?? "library"}:${clipId ?? "new"}`;
 }

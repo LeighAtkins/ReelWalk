@@ -3,9 +3,11 @@ import { shotCards, updateShotCard, placeShotTake, placeShotAsset, type ShotCard
 import { activeEndRequestId } from "../guided-frame-pair";
 import { ShotBoard } from "./shot-board";
 import { physicalTextEdit } from "./physical-text-edit";
+import "./editor-polish.css";
+import { captionWrites, type CaptionStatus } from "@/lib/caption-writes";
 import shotBoardStyles from "./shot-board.module.css";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import dynamic from "next/dynamic";
 import { useRouter } from "next/navigation";
 import type { PlayerRef } from "@remotion/player";
@@ -32,6 +34,7 @@ import { canExport, fixAllCommand, safeFixes, type CriticFinding, type CriticFix
   DEFAULT_PANO_MS,
   instagramAudioLabel,
   instagramIssues,
+  timelineSchema,
   MAX_TEXTS,
   REEL_FORMAT,
   removeText,
@@ -65,7 +68,7 @@ import { canExport, fixAllCommand, safeFixes, type CriticFinding, type CriticFix
 import { ELEGANT_FADE_S, sfxAssets, type ReelAsset } from "@reelwalk/render/reel";
 import { surfacePatch, withoutMotionCut, musicFieldsFromAnalysis, musicWithGrid, parseAudioAnalysis, type AudioAnalysis as TrackAnalysis, type MoveId } from "@reelwalk/core";
 import { SoundControl } from "./sound-control";
-import { deleteReel, exportReel, readyPreviews, saveCaption } from "@/app/actions";
+import { deleteReel, exportReel, readyPreviews } from "@/app/actions";
 import { deleteBrief, saveBrief } from "@/app/ai-actions";
 import { analyseInstagramSound } from "@/app/instagram-audio-actions";
 import { runAiJob } from "@/lib/ai-jobs-client";
@@ -372,16 +375,85 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
   const { history, generation, dispatch, runCommand: runDocumentCommand, snapshot, endGesture } = useDocument(initialTimeline, sourceDurations, () => brandKitRef.current);
   const timeline = history.present;
   const [title, setTitle] = useState(reel.title);
-  const [caption, setCaption] = useState(reel.caption);
+  const [caption, setCaptionValue] = useState(reel.caption);
+  const [captionStatus, setCaptionStatus] = useState<CaptionStatus>("saved");
+  const [captionFailure, setCaptionFailure] = useState<{ reason: string; message: string; serverCaption?: string } | null>(null);
+  const [captionSuggestion, suggestCaption] = useState<string | null>(null);
+  const forceVersion = useRef<number | null>(null);
+  const confirmedCaption = useRef(reel.caption);
+  const currentCaption = useRef(reel.caption);
+  const captionEdits = useRef(0);
+  const saveCaptionValue = useCallback(async (value: string) => {
+    const force = forceVersion.current === captionEdits.current;
+    forceVersion.current = null;
+    setCaptionFailure(null);
+    try {
+      const response = await fetch(`/api/reels/${encodeURIComponent(reel.id)}/caption`, {
+        method: "POST", headers: { "content-type": "application/json" },
+        body: JSON.stringify({ caption: value, expectedCaption: confirmedCaption.current, ...(force && { force: true }) }),
+      });
+      const result = await response.json();
+      if ((response.ok && result.ok) || (response.status === 409 && result.serverCaption === value)) {
+        confirmedCaption.current = value;
+        return true;
+      }
+      setCaptionFailure({ reason: result.reason, serverCaption: result.serverCaption,
+        message: result.reason === "signed-out" ? "Sign in in another tab, then retry saving the caption." :
+          result.reason === "conflict" ? "The caption changed in another tab." : result.message ?? "Could not save the caption." });
+    } catch {
+      setCaptionFailure({ reason: "network", message: "Could not reach ReelWalk to save the caption." });
+    }
+    return false;
+  }, [reel.id]);
+  const captions = useRef<ReturnType<typeof captionWrites> | null>(null);
+  useLayoutEffect(() => {
+    const queue = captionWrites(reel.caption, saveCaptionValue, setCaptionStatus);
+    captions.current = queue;
+    return () => queue.dispose();
+  }, [reel.id, saveCaptionValue]);
+  const setCaption = (value: string) => {
+    captionEdits.current++;
+    currentCaption.current = value;
+    setCaptionValue(value);
+    captions.current!.change(value);
+  };
+  const [textDraft, updateTextDraft] = useState<TextDraft | null>(null);
+  const textDraftKey = "reelwalk:add-text:" + reel.id;
+  useEffect(() => {
+    try {
+      const value = sessionStorage.getItem(textDraftKey);
+      if (value) updateTextDraft(JSON.parse(value));
+    } catch { /* Drafts still survive sheet dismissal when storage is unavailable. */ }
+  }, [textDraftKey]);
+  const setTextDraft = useCallback((value: TextDraft | null) => {
+    updateTextDraft(value);
+    try {
+      if (value) sessionStorage.setItem(textDraftKey, JSON.stringify(value));
+      else sessionStorage.removeItem(textDraftKey);
+    } catch { /* The open editor retains the draft in memory. */ }
+  }, [textDraftKey]);
+  const [saveRecovery, setSaveRecovery] = useState<"close" | "status" | null>(null);
   const [selection, setSelection] = useState<Selection>(null);
   // The camera move the Moves sheet asked the AI sheet for (ADR 0076); cleared when that sheet closes.
   const [aiMove, setAiMove] = useState<MoveId | null>(null);
-  const [showShots, setShowShots] = useState(Boolean(initialTimeline.shotBoard) || initialTimeline.clips.length === 0);
+  const [showShots, setShowShots] = useState(initialTimeline.clips.length === 0);
+  const viewKey = "reelwalk:view:" + reel.id;
+  useEffect(() => {
+    try {
+      const view = sessionStorage.getItem(viewKey);
+      if (view === "board" || view === "preview") setShowShots(view === "board");
+    } catch { /* Session storage is optional. */ }
+  }, [viewKey]);
+  const rememberView = useCallback((board: boolean) => {
+    setShowShots(board);
+    try { sessionStorage.setItem(viewKey, board ? "board" : "preview"); } catch { /* Session storage is optional. */ }
+  }, [viewKey]);
+
   const [shotCardId, setShotCardId] = useState<string | null>(null);
   const [sheet, setSheet] = useState<SheetName | null>(autoStart ? "autopilot" : openLibrary && initialTimeline.clips.length === 0 ? "media" : null);
   useEffect(() => {
     if (sheet && sheet !== "ai-video" && sheet !== "media") setShowShots(false);
-  }, [sheet]);
+  }, [sheet, setShowShots]);
   const [uploads, setUploads] = useState<PendingUpload[]>([]);
   const [musicUploading, setMusicUploading] = useState(false);
   // Editing to the beat (ADR 0059): measured clip motion and song bars, gathered when the Music sheet opens.
@@ -419,7 +491,113 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
     playerRef.current = instance;
     setPlayer(instance);
   }, []);
-  const autosave = useAutosave(reel.id, reel.revision, timeline, title);
+  const timelineSave = useAutosave(reel.id, reel.revision, timeline, title);
+  const flushAll = useCallback(async (pendingTimeline?: Timeline) => {
+    if (!(await timelineSave.flush(pendingTimeline))) return false;
+    let version;
+    do {
+      version = captionEdits.current;
+      if ((await captions.current!.flush()) === null || !(await timelineSave.flush())) return false;
+    } while (version !== captionEdits.current);
+    return true;
+  }, [timelineSave.flush, captions]);
+  const status = ["conflict", "signed-out", "error"].includes(timelineSave.status) ? timelineSave.status
+    : captionFailure?.reason === "signed-out" && captionStatus === "error" ? "signed-out"
+    : captionStatus === "saved" ? timelineSave.status : captionStatus;
+  const autosave = { flush: flushAll, status, message: timelineSave.message ?? captionFailure?.message };
+  const draftSnapshot = () => ({ reelId: reel.id, revision: timelineSave.revision.current, timeline: snapshot().timeline, title, caption, textDraft });
+  type LocalDraft = { timeline?: Timeline; title?: string; caption?: string; expectedCaption?: string; revision: number };
+  const draftKey = "reelwalk:draft:" + reel.id;
+  const [restore, setRestore] = useState<LocalDraft | null>(null);
+  const storedHere = useRef(false);
+  const discarded = useRef(false);
+  const uploadTasks = useRef(new Set<Promise<unknown>>());
+  type FailedUpload = { file: File; kind: "clip" | "music" | "logo"; message: string };
+  const failures = useRef<FailedUpload[]>([]);
+  const [failedUploads, setFailedUploads] = useState<FailedUpload[]>([]);
+  const uploadVersion = useRef(0);
+  const [pendingUploads, setPendingUploads] = useState(0);
+  const trackUpload = useCallback(async <T,>(operation: () => Promise<T>) => {
+    const task = operation();
+    uploadVersion.current++;
+    uploadTasks.current.add(task);
+    setPendingUploads(uploadTasks.current.size);
+    try { return await task; }
+    finally {
+      uploadTasks.current.delete(task);
+      setPendingUploads(uploadTasks.current.size);
+    }
+  }, []);
+  const recordFailure = useCallback((file: File, kind: FailedUpload["kind"], error: unknown) => {
+    const message = error instanceof Error ? error.message : "Upload failed.";
+    failures.current = [...failures.current, { file, kind, message }];
+    setFailedUploads(failures.current);
+  }, []);
+  useEffect(() => {
+    try {
+      const raw = sessionStorage.getItem(draftKey);
+      if (!raw) return;
+      const draft: LocalDraft = JSON.parse(raw);
+      if (draft.timeline && !timelineSchema.safeParse(draft.timeline).success) return;
+      if (draft.title !== undefined && typeof draft.title !== "string" || draft.caption !== undefined && typeof draft.caption !== "string") return;
+      if (draft.timeline && JSON.stringify(draft.timeline) !== JSON.stringify(initialTimeline) ||
+          draft.title !== undefined && draft.title !== reel.title || draft.caption !== undefined && draft.caption !== reel.caption) setRestore(draft);
+      else sessionStorage.removeItem(draftKey);
+    } catch { /* Storage is optional. */ }
+  }, [draftKey, initialTimeline, reel.title, reel.caption]);
+  useLayoutEffect(() => {
+    if (discarded.current || restore) return;
+    const saved = timelineSave.saved.current;
+    const draft: LocalDraft = { revision: timelineSave.revision.current };
+    if (timeline !== saved.timeline) draft.timeline = timeline;
+    if (title !== saved.title) draft.title = title;
+    if (caption !== confirmedCaption.current || captionStatus !== "saved") {
+      draft.caption = caption;
+      draft.expectedCaption = confirmedCaption.current;
+    }
+    try {
+      if (Object.keys(draft).length > 1) {
+        sessionStorage.setItem(draftKey, JSON.stringify(draft));
+        storedHere.current = true;
+      } else if (storedHere.current) sessionStorage.removeItem(draftKey);
+    } catch { /* Download remains available in recovery. */ }
+  }, [restore, draftKey, timeline, title, caption, timelineSave.status, captionStatus, timelineSave.saved, timelineSave.revision]);
+  useEffect(() => {
+    if (status === "saved") setSaveRecovery(null);
+    if (status === "saved" && !pendingUploads && !musicUploading) return;
+    const guard = (event: BeforeUnloadEvent) => {
+      if (!discarded.current) { event.preventDefault(); event.returnValue = ""; }
+    };
+    window.addEventListener("beforeunload", guard);
+    return () => window.removeEventListener("beforeunload", guard);
+  }, [status, pendingUploads, musicUploading]);
+  const discard = () => {
+    discarded.current = true;
+    captions.current!.dispose();
+    timelineSave.dispose();
+    try { if (!restore) sessionStorage.removeItem(draftKey); } catch { /* Storage is optional. */ }
+  };
+  const waitForUploadsAndFlush = async () => {
+    for (;;) {
+      while (uploadTasks.current.size) await Promise.allSettled(uploadTasks.current);
+      if (failures.current.length) {
+        setSheet(null);
+        return { ok: false, failedCount: failures.current.length, message: failures.current[0].message };
+      }
+      const version = uploadVersion.current;
+      const ok = await flushAll(snapshot().timeline);
+      if (version === uploadVersion.current) return { ok, failedCount: 0 };
+    }
+  };
+  const downloadDraft = () => {
+    const url = URL.createObjectURL(new Blob([JSON.stringify(draftSnapshot(), null, 2)], { type: "application/json" }));
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = reel.id + "-draft.json";
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
   // Script mode (ADR 0060): an approved script's takes are followed while the editor is open, not only the sheet.
   const scriptRun = useScriptRun(reel.id);
   const scriptReady = scriptRun.toPlace.length;
@@ -570,6 +748,7 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
   }, [totalMs, clock, seek]);
 
   const togglePlay = useCallback(() => {
+    setShowShots(false);
     const player = playerRef.current;
     if (!player) return;
     if (player.isPlaying()) player.pause();
@@ -610,7 +789,7 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
           if (batch[committed].thumbUrl) URL.revokeObjectURL(batch[committed].thumbUrl!);
           committed++;
         }
-        if (ready.length > 0) {
+        if (ready.length > 0 && !discarded.current) {
           setLibrary((current) => ({ ...current, ...Object.fromEntries(ready.map((asset) => [asset.id, asset])) }));
           apply((current) => addClips(current, ready.map(clipFromAsset)));
         }
@@ -628,14 +807,14 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
             );
           } catch (error) {
             results[index] = null;
-            showToast(error instanceof Error ? error.message : `Could not upload ${item.name}.`);
+            recordFailure(item.file, "clip", error);
           }
           commit();
         }
       };
-      await Promise.all([worker(), worker()]);
+      await trackUpload(() => Promise.all([worker(), worker()]));
     },
-    [apply, showToast],
+    [apply, recordFailure, trackUpload],
   );
 
   // ?auto=1 has done its work once the editor is open: reopening the address opens the reel.
@@ -655,22 +834,34 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
   }, [reel.id, addFiles]);
 
   const uploadMusic = useCallback(
-    async (file: File) => {
+    (file: File) => trackUpload(async () => {
       setMusicUploading(true);
       try {
         const asset = await uploadFile(file, () => undefined);
         if (asset.kind !== "AUDIO") throw new Error(`${file.name} is not an audio file.`);
         setLibrary((current) => ({ ...current, [asset.id]: asset }));
-        runCommand({ type: "setMusic", music: { assetId: asset.id, sourceStartMs: 0, volume: 0.8, ...songFields(asset) } });
+        const result = runCommand({ type: "setMusic", music: { assetId: asset.id, sourceStartMs: 0, volume: 0.8, ...songFields(asset) } });
+        if (result.rejected) throw new Error(result.rejected);
         setSelection({ kind: "music" });
       } catch (error) {
-        showToast(error instanceof Error ? error.message : "Could not upload the song.");
+        recordFailure(file, "music", error);
       } finally {
         setMusicUploading(false);
       }
-    },
-    [runCommand, showToast],
+    }),
+    [runCommand, trackUpload, recordFailure],
   );
+  const uploadLogo = (file: File) => trackUpload(async () => {
+    try {
+      const asset = await uploadFile(file, () => undefined);
+      setLibrary(current => ({ ...current, [asset.id]: asset }));
+      apply(current => setLogo(current, { corner: "top-right", size: 0.2, ...current.logo, assetId: asset.id }), "logo");
+      return asset;
+    } catch (error) {
+      recordFailure(file, "logo", error);
+      throw error;
+    }
+  });
 
   // Editing to an Instagram sound (ADR 0019): the server keeps a private copy
   // of its preview; its length and tempo are found here, like an upload's.
@@ -1041,6 +1232,7 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
         const startMs = clock.get();
         // A callout's label sits right of centre with its point below-left of it (ADR 0061); the dot is then dragged onto the feature.
         apply((current) => addText(current, draft.callout ? { ...draft, id, startMs, x: 0.62, y: 0.5, callout: { x: 0.4, y: 0.64 } } : { ...draft, id, startMs, x: 0.5, y, ...(draft.physical3d ? physicalTextEdit(current, startMs) : {}) }));
+        setTextDraft(null);
         setSelection({ kind: "text", id });
         if (draft.callout) showToast("Drag the blue dot onto the feature, then Pin it to follow it.", 4000);
         // Park just past the entry animation (pop or slow fade), so the paused preview shows the text fully.
@@ -1048,7 +1240,7 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
       }
       setSheet(null);
     },
-    [apply, clock, seek, selectedText, sheet, showToast, timeline],
+    [apply, clock, seek, selectedText, setTextDraft, sheet, showToast, timeline],
   );
 
   const selectAndShow = useCallback(
@@ -1154,24 +1346,30 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
   }, [selectedText, placingShot, library, apply]);
 
   // ── Export ──────────────────────────────────────────────────
-  const openExport = useCallback(async () => {
+  const exporting = useRef(false);
+  const openExport = () => {
     playerRef.current?.pause();
-    setExportState({ busy: false, error: null, issues: null });
+    if (!exporting.current) setExportState({ busy: false, error: null, issues: null });
     setSheet("export");
-    const saved = await autosave.flush();
-    if (!saved) setExportState({ busy: false, error: autosave.message ?? "Save your changes before exporting.", issues: null });
-  }, [autosave]);
-
-  const confirmExport = useCallback(async () => {
-    setExportState((current) => ({ ...current, busy: true, error: null }));
-    if (!(await autosave.flush())) {
-      setExportState({ busy: false, error: "Could not save the latest changes, so the export did not start.", issues: null });
-      return;
+  };
+  const confirmExport = async () => {
+    if (exporting.current) return;
+    exporting.current = true;
+    setExportState({ busy: true, error: null, issues: null });
+    try {
+      const saved = await waitForUploadsAndFlush();
+      if (saved.failedCount) return;
+      if (!saved.ok) throw new Error("Could not save the latest changes. Resolve any save errors before exporting.");
+      const result = await exportReel({ id: reel.id, expectedRevision: timelineSave.revision.current });
+      if (result && !result.ok) setExportState({ busy: true, error: result.message ?? "Could not start the export.", issues: result.issues, upgrade: result.upgrade });
+    } catch (error) {
+      if (error instanceof Error && error.message === "NEXT_REDIRECT") throw error;
+      setExportState({ busy: true, error: error instanceof Error ? error.message : "Could not start the export. Try again.", issues: null });
+    } finally {
+      exporting.current = false;
+      setExportState(current => ({ ...current, busy: false }));
     }
-    // On success the action redirects to the export screen.
-    const result = await exportReel({ id: reel.id });
-    if (result && !result.ok) setExportState({ busy: false, error: result.message ?? null, issues: result.issues, upgrade: result.upgrade });
-  }, [autosave, reel.id]);
+  };
 
   // ── Make it for me ──────────────────────────────────────────
   // Runs once the shots are up. A first cut by rule opens in the review within
@@ -1290,10 +1488,11 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
       .finally(() => setNaming((count) => count - 1));
   }, [sheet, timeline.clips, reel.id, apply]);
 
-  const close = useCallback(async () => {
-    await autosave.flush();
-    router.push("/");
-  }, [autosave, router]);
+  const close = async () => {
+    if (pendingUploads) showToast(`Waiting for ${pendingUploads} uploads before closing…`);
+    if ((await waitForUploadsAndFlush()).ok) router.push("/");
+    else setSaveRecovery("close");
+  };
 
   // ── Keyboard (desktop) ──────────────────────────────────────
   useEffect(() => {
@@ -1399,8 +1598,9 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
     saved: "Saved",
     unsaved: "Editing…",
     saving: "Saving…",
-    error: "Not saved",
-    conflict: "Not saved",
+    error: "Couldn\u2019t save",
+    "signed-out": "Couldn\u2019t save",
+    conflict: "Couldn\u2019t save",
   }[autosave.status];
 
   // ── Toolbars: what a tap reaches (ADR 0064) ─────────────────
@@ -1437,7 +1637,11 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
     details: { icon: <DetailsIcon />, onClick: () => setSheet("details") },
     caption: { icon: <CaptionIcon />, onClick: () => setSheet("caption") },
     campaign: { icon: <DetailsIcon />, disabled: !hasClips, onClick: async () => {
-      if (!(await autosave.flush())) { showToast("Save this reel before making a campaign.", 4000); return; }
+      const saved = await waitForUploadsAndFlush();
+      if (!saved.ok) {
+        if (!saved.failedCount) showToast("Save this reel before making a campaign.", 4000);
+        return;
+      }
       router.push(`/campaigns?source=${encodeURIComponent(reel.id)}`);
     } },
     logo: { icon: <LogoIcon />, onClick: () => setSheet("logo"), disabled: !hasClips, pressed: timeline.logo !== null },
@@ -1550,6 +1754,15 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
         : { placeholder: "Change anything…", prefix: "" };
   const activeExtension = sheet?.startsWith("ext:") ? EXTENSION_CONTROLS.find((extension) => `ext:${extension.id}` === sheet) : undefined;
 
+  const captionConflict = captionFailure?.reason === "conflict" && <div className="banner" role="alert">
+        <span>Latest caption: {captionFailure.serverCaption || "(empty)"}</span>
+        <button type="button" onClick={() => { forceVersion.current = captionEdits.current; void captions.current!.flush(); }}>Keep mine</button>
+        <button type="button" onClick={() => {
+          confirmedCaption.current = captionFailure.serverCaption!;
+          setCaption(confirmedCaption.current);
+          void captions.current!.flush();
+        }}>Use latest</button>
+      </div>;
   const closeSheet = () => { setSheet(null); setShotCardId(null); };
 
   // When the tools run past the edge, a fade on that side says there are more.
@@ -1586,7 +1799,7 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
             onBlur={() => !title.trim() && setTitle(reel.title)}
           />
           <span className="save-state" role="status" data-testid="save-state" data-status={autosave.status}>
-            {saveLabel}
+            {["error", "signed-out", "conflict"].includes(status) ? <button type="button" onClick={() => setSaveRecovery("status")}>{saveLabel}</button> : saveLabel}
           </span>
         </div>
         <div className="editor-top-actions">
@@ -1599,19 +1812,71 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
         </div>
       </header>
 
-      {autosave.status === "conflict" ? (
-        <div className="banner" role="alert" data-testid="conflict-banner">
-          <span>{autosave.message}</span>
-          <button type="button" className="btn" onClick={() => window.location.reload()}>
-            Reload
-          </button>
+      {failedUploads.length > 0 && <div className="banner" role="alert">
+        {failedUploads.map(failure => failure.file.name + " — " + failure.message).join(" · ")}
+        <button type="button" onClick={() => {
+          const retry = failures.current;
+          failures.current = [];
+          setFailedUploads([]);
+          const clips = retry.filter(item => item.kind === "clip").map(item => item.file);
+          if (clips.length) void addFiles(clips);
+          for (const item of retry) {
+            if (item.kind === "music") void uploadMusic(item.file);
+            if (item.kind === "logo") void uploadLogo(item.file).catch(() => undefined);
+          }
+        }}>Retry failed uploads</button>
+        <button type="button" onClick={() => { failures.current = []; setFailedUploads([]); }}>Continue without failed uploads</button>
+      </div>}
+      {captionSuggestion !== null && <div className="banner" role="status">
+        AI suggested a new caption — {captionSuggestion}
+        <button type="button" onClick={() => { setCaption(captionSuggestion); suggestCaption(null); }}>Use suggestion</button>
+        <button type="button" onClick={() => suggestCaption(null)}>Dismiss</button>
+      </div>}
+      {restore && <div className="banner" role="status">
+        {restore.revision !== reel.revision && "The saved reel changed since this draft. "}
+        <button type="button" onClick={() => {
+          if (restore.timeline) apply(() => restore.timeline!);
+          if (restore.title !== undefined) setTitle(restore.title);
+          if (restore.caption !== undefined) {
+            confirmedCaption.current = restore.expectedCaption ?? confirmedCaption.current;
+            setCaption(restore.caption);
+          }
+          storedHere.current = true;
+          setRestore(null);
+        }}>Restore unsaved draft</button>
+        <button type="button" onClick={() => { setRestore(null); try { sessionStorage.removeItem(draftKey); } catch { /* storage unavailable */ } }}>Dismiss</button>
+      </div>}
+      {sheet !== "caption" && captionConflict}
+      {(saveRecovery && status !== "saved") || status === "conflict" || status === "signed-out" ? (
+        <div className="banner save-recovery" role="alert" data-testid="conflict-banner">
+          <span>{autosave.message ?? "Saving changes\u2026"}</span>
+          {status === "signed-out" && <a href="/login" target="_blank" rel="noopener noreferrer">Sign in in a new tab</a>}
+          {status === "conflict" ? <>
+            <button type="button" className="btn" onClick={downloadDraft}>Download my edit as a copy</button>
+            <button type="button" className="btn" onClick={() => {
+              if (pendingUploads && !window.confirm(`Uploading ${pendingUploads} uploads. Leave without them?`)) return;
+              discard();
+              window.location.reload();
+            }}>Discard mine and load latest</button>
+          </> : <button type="button" className="btn" onClick={async () => {
+            if (await timelineSave.retry() && (await waitForUploadsAndFlush()).ok) {
+              setSaveRecovery(null);
+              if (saveRecovery === "close") router.push("/");
+            }
+          }}>Retry save</button>}
+          <button type="button" className="btn" onClick={() => {
+            if (pendingUploads && !window.confirm(`Uploading ${pendingUploads} uploads. Leave without them?`)) return;
+            discard();
+            setTextDraft(null);
+            router.push("/");
+          }}>Discard and leave</button>
         </div>
       ) : null}
 
       <div className={shotBoardStyles.workspace}>
         <nav className={shotBoardStyles.tabs} aria-label="Editor view">
-          <button type="button" aria-pressed={showShots} onClick={() => setShowShots(true)}>Shot board</button>
-          <button type="button" aria-pressed={!showShots} onClick={() => setShowShots(false)}>Reel preview</button>
+          <button type="button" aria-pressed={showShots} onClick={() => rememberView(true)}>Shot board</button>
+          <button type="button" aria-pressed={!showShots} onClick={() => rememberView(false)}>Reel preview</button>
         </nav>
         <div className={shotBoardStyles.boardViewport} style={{ display: showShots ? undefined : "none" }}>
       <ShotBoard onUseTake={(id, asset) => apply(current => placeShotAsset(current, id, clipFromAsset(asset)))} timeline={timeline} library={library} onChange={apply} onAsset={asset => setLibrary(current => ({ ...current, [asset.id]: asset }))} onPrepare={id => { setShotCardId(id); setSheet("ai-video"); }} />
@@ -1676,7 +1941,7 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
       <>
       <div>
       <div className="transport">
-        <button type="button" className="icon-btn" aria-label={playing ? "Pause" : "Play"} onClick={() => { setShowShots(false); togglePlay(); }} disabled={!hasClips}>
+        <button type="button" className="icon-btn" aria-label={playing ? "Pause" : "Play"} onClick={togglePlay} disabled={!hasClips}>
           {playing ? <PauseIcon /> : <PlayIcon />}
         </button>
         <Timecode clock={clock} totalMs={totalMs} />
@@ -1783,7 +2048,9 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
             type="button"
             className="btn"
             onClick={async () => {
-              if (await autosave.flush()) window.location.reload();
+              if (pendingUploads) showToast(`Waiting for ${pendingUploads} uploads before reloading…`);
+              if ((await waitForUploadsAndFlush()).ok) { discarded.current = true; window.location.reload(); }
+              else setSaveRecovery("status");
             }}
           >
             Reload
@@ -1801,6 +2068,12 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
         <AiVideoPanel key={shotCardId ?? "legacy"} card={shotCardId ? shotCards(timeline).find(card => card.id === shotCardId) : undefined}
           onCardRecovery={shotCardId ? async (key, value) => { const card = shotCards(snapshot().timeline).find(card => card.id === shotCardId); if (!card) return false; dispatch({ type: "shot-operation", cardId: shotCardId, patch: { recovery: { ...card.recovery, [key]: value } } }); return autosave.flush(snapshot().timeline); } : undefined}
           onCardDraft={shotCardId ? (draft, frameAssetIds) => apply(current => updateShotCard(current, shotCardId, card => ({ ...card, draft, frameAssetIds }))) : undefined}
+          onClearFailedRequest={shotCardId ? async requestId => {
+            const card = shotCards(snapshot().timeline).find(card => card.id === shotCardId);
+            if (!card?.request || card.request.id !== requestId) return false;
+            dispatch({ type: "shot-operation", cardId: shotCardId, patch: { request: undefined } });
+            return autosave.flush(snapshot().timeline);
+          } : undefined}
           onCardRequest={shotCardId ? async request => { if (!shotCards(snapshot().timeline).some(card => card.id === shotCardId && card.draft === request.draft)) return false; dispatch({ type: "shot-operation", cardId: shotCardId, patch: { request } }); return autosave.flush(snapshot().timeline); } : undefined}
           onCardPair={shotCardId ? async (pair, expectedId, expectedEndRequestId) => {
             const card = shotCards(snapshot().timeline).find(card => card.id === shotCardId);
@@ -1956,7 +2229,7 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
         />
       ) : null}
 
-      {sheet === "text-new" ? <TextSheet initial={null} brandKit={brandKit} onSave={saveText} onClose={closeSheet} /> : null}
+      {sheet === "text-new" ? <TextSheet initial={null} retainedDraft={textDraft} onClearDraft={() => setTextDraft(null)} onDraftChange={setTextDraft} brandKit={brandKit} onSave={saveText} onClose={closeSheet} /> : null}
       {(sheet === "text-edit" || sheet === "text-particles" || sheet === "text-walk") && selectedText ? (
         <TextSheet initial={selectedText} brandKit={brandKit} playheadNow={clock.get} title={selectedText} music={timeline.music} focus={sheet === "text-particles" ? "particles" : sheet === "text-walk" ? "walk-through" : undefined} onSave={saveText} onClose={closeSheet} />
       ) : null}
@@ -2113,7 +2386,6 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
 
       {sheet === "details" ? (
         <DetailsSheet
-          reelId={reel.id}
           details={timeline.details}
           onChange={(details) => apply((current) => keepTextsClearOfCard(setDetails(current, details)), "details")}
           onCaption={(text) => {
@@ -2124,7 +2396,7 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
         />
       ) : null}
 
-      {sheet === "caption" ? <CaptionSheet reelId={reel.id} caption={caption} askAvailable={askAvailable} onClose={closeSheet} onChange={setCaption} /> : null}
+      {sheet === "caption" ? <CaptionSheet recovery={captionConflict} error={captionFailure?.message} status={captionStatus} onRetry={() => void captions.current!.flush()} reelId={reel.id} caption={caption} askAvailable={askAvailable} onClose={closeSheet} onChange={setCaption} /> : null}
       {sheet === "zoom" && selectedClip ? (
         <ZoomSheet clip={selectedClip} asset={library[selectedClip.assetId]} onHeadLock={(headLock) => runCommand({ type: "setHeadLock", clipId: selectedClip.id, headLock: headLock ?? null })} onChange={(zoom) => apply((current) => updateClip(current, selectedClip.id, { zoom }), `zoom-${selectedClip.id}`)} onClose={closeSheet} />
       ) : null}
@@ -2153,12 +2425,12 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
         <LogoSheet
           library={libraryList}
           logo={timeline.logo}
-          onChange={(logo) => apply((current) => setLogo(current, logo), "logo")}
-          onUpload={async (file) => {
-            const asset = await uploadFile(file, () => undefined);
-            setLibrary((current) => ({ ...current, [asset.id]: asset }));
-            return asset;
-          }}
+          onChange={(logo) => apply(current => {
+            // LogoSheet echoes an uploaded asset after uploadLogo applies it.
+            if (logo && logo.assetId !== timeline.logo?.assetId && current.logo?.assetId === logo.assetId) return current;
+            return setLogo(current, logo);
+          }, "logo")}
+          onUpload={uploadLogo}
           onClose={closeSheet}
         />
       ) : null}
@@ -2182,6 +2454,7 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
           onAsk={async (request, answers) => {
             // The editor's own copy of the timeline goes along, so unsaved work counts; the answer is a proposal against its generation (ADR 0048).
             const base = snapshot();
+            const captionVersion = captionEdits.current;
             const data = await runAiJob<
               | { ok: true; timeline: unknown; note: string; applied: string[]; skipped: string[]; questions: string[]; assets?: LibraryAsset[]; instagramPick?: InstagramAudioTrack; caption?: string }
               | { ok: false; message: string; upgrade?: boolean }
@@ -2192,14 +2465,17 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
             if (data.applied.length > 0) {
               // The edit and the Instagram sound it chose (snapped to) are one undo step; stale or invalid, nothing changes.
               const landed = await landProposal(proposalDeps, base.generation, data.timeline, data.instagramPick);
-              if (!landed.ok) return { ok: false, message: landed.message };
+              if (!landed.ok) {
+                if (data.caption !== undefined && captionVersion !== captionEdits.current) suggestCaption(data.caption);
+                return { ok: false, message: landed.message };
+              }
               showToast(data.note, 6000);
               setSheet(null);
             }
             // A caption written for the post is kept with the reel (it is not part of the edit).
-            if (data.caption) {
-              setCaption(data.caption);
-              void saveCaption({ id: reel.id, caption: data.caption }).catch(() => undefined);
+            if (data.caption !== undefined) {
+              if (captionVersion === captionEdits.current) setCaption(data.caption);
+              else suggestCaption(data.caption);
             }
             return { ok: true, note: data.note, applied: data.applied, skipped: data.skipped, questions: data.questions ?? [] };
           }}
@@ -2216,14 +2492,20 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
         />
       ) : null}
 
-      {sheet === "director" ? <DirectorSheet reelId={reel.id} timeline={timeline} generation={generation} library={libraryList} onClose={closeSheet} onAssets={(assets) => setLibrary((current) => ({ ...current, ...Object.fromEntries(assets.map((asset) => [asset.id, asset])) }))} onApply={async (review) => {
+      {sheet === "director" ? <DirectorSheet snapshot={() => ({ ...snapshot(), caption: currentCaption.current })} reelId={reel.id} timeline={timeline} generation={generation} library={libraryList} onClose={notice => { closeSheet(); if (notice) showToast(notice, 6000); }} onAssets={(assets) => setLibrary((current) => ({ ...current, ...Object.fromEntries(assets.map((asset) => [asset.id, asset])) }))} onApply={async (review, cancelled = () => false) => {
         if (review.assets.length) setLibrary(current => ({ ...current, ...Object.fromEntries(review.assets.map(asset => [asset.id, asset])) }));
         // The plan may have chosen an Instagram sound; like the ask flow, it lands in the same step as the edit, so the reel actually has music.
-        const landed = await landProposal(proposalDeps, reviewGeneration({ snapshot }, review), review.timeline, review.instagramPick);
+        const landed = await landProposal({
+          ...proposalDeps,
+          runCommand: (...args) => {
+            if (cancelled()) throw new Error("Director stopped.");
+            return proposalDeps.runCommand(...args);
+          },
+        }, reviewGeneration({ snapshot }, review), review.timeline, review.instagramPick);
         if (!landed.ok) return landed;
+        if (cancelled()) return landed;
         if (review.plan.edit.caption) {
           setCaption(review.plan.edit.caption);
-          void saveCaption({ id: reel.id, caption: review.plan.edit.caption }).catch(() => undefined);
         }
         showToast("Applied Opus's proposed edit. Undo takes it back.");
         return landed;
@@ -2335,6 +2617,7 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
               onFix={applyCriticFix} onFixAll={fixAllCritic} onShow={showFinding} />
           }
           durationMs={totalMs}
+          pendingUploads={pendingUploads}
           busy={exportState.busy}
           error={exportState.error}
           upgrade={exportState.upgrade}

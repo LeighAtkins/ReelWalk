@@ -1,3 +1,4 @@
+import { CREATE_MEDIA_LIMIT } from "./upload-selection";
 import { createHash, randomUUID } from "node:crypto";
 import { addClips, emptyTimeline, isVoiceId, parseTimeline, voiceName, type Timeline, type VoiceId } from "@reelwalk/core";
 import { prisma } from "@reelwalk/db";
@@ -28,7 +29,7 @@ export const CREATE_ANGLES: CreateAngle[] = [
 ];
 
 export const IDEA_MAX = 1000;
-export const MEDIA_MAX = 20;
+export const MEDIA_MAX = CREATE_MEDIA_LIMIT;
 
 /** What the agent is told for one option: the idea in quotes (as a note is), the angle, the words-on-screen choice and what is on the reel. */
 export function createBrief(input: { idea: string; angle: CreateAngle; captions: boolean; reelId: string; title: string; revision: number; uploads: number; voice?: VoiceId | null }): string {

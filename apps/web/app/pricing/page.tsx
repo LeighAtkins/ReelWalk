@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { DEFAULT_USER_EMAIL } from "@reelwalk/db";
 import Link from "next/link";
 import { SiteFooter, SiteHeader } from "@/components/landing/landing";
 import styles from "@/components/landing/landing.module.css";
@@ -6,6 +7,7 @@ import { PricingSection } from "@/components/landing/pricing";
 import { TabBar } from "@/components/tab-bar";
 import { pickAttribution } from "@/lib/attribution";
 import { getSessionUser } from "@/lib/auth";
+import { canManage } from "@/lib/workspace-access";
 import { workspacePlan } from "@/lib/plans";
 import { OG_IMAGE } from "@/lib/site";
 import { CurrencyScope } from "@/components/currency";
@@ -30,30 +32,31 @@ export default async function PricingPage({ searchParams }: { searchParams: Prom
   const resolution = await requestCurrency();
   const offered = offeredCurrencies();
   const currency = chargeableCurrency(resolution.currency);
+  const billingOn = isBillingConfigured();
+  const annual = { aud: isIntervalAvailable("year", "aud"), usd: isIntervalAvailable("year", "usd") };
   if (!user) {
     // Ad parameters on the link to /pricing travel on to sign-up (ADR 0080).
     const attribution = pickAttribution(await searchParams);
     return (
       <CurrencyScope className={styles.page} resolution={resolution} offered={offered}>
         <SiteHeader plansHref="#pricing" attribution={attribution} />
-        <main className={styles.main}>
-          <PricingSection viewer={{ signedIn: false, attribution }} currency={currency} offered={offered} />
+        <main id="main-content" tabIndex={-1} className={styles.main}>
+          <PricingSection standalone annual={billingOn ? annual : undefined} viewer={{ signedIn: false, attribution }} currency={currency} offered={offered} />
         </main>
         <SiteFooter />
       </CurrencyScope>
     );
   }
   const current = await workspacePlan(user.workspaceId);
-  const billingOn = isBillingConfigured();
   return (
     <>
       <CurrencyScope resolution={resolution} offered={offered}>
-      <main className="shell readable">
+      <main id="main-content" tabIndex={-1} className="shell pricing-shell">
         <p className="muted small" style={{ marginBottom: 0 }}>
-          <Link href="/account">Back to Account</Link>
+          <Link href="/account" className="back-link">Back to Account</Link>
         </p>
-        <PricingSection
-          viewer={{ signedIn: true, currentPlan: current.id, billingOn, yearlyOn: billingOn && isIntervalAvailable("year", currency) }}
+        <PricingSection standalone annual={annual}
+          viewer={{ signedIn: true, owner: canManage(user.role), currentPlan: current.id, billingOn, demo: user.email === DEFAULT_USER_EMAIL, workspaceId: user.workspaceId, studio: user.workspace.name }}
           currency={currency}
           offered={offered}
         />

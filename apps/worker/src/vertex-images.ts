@@ -64,7 +64,7 @@ export function composePrompt(end: "first" | "last", instruction: string, option
       ? "Identity is the priority: the last attempt changed her face. Reproduce the reference face feature for feature (eye shape and spacing, nose, lips, jaw, hairline, hair length, parting and colour); do not beautify, age, restyle or reinterpret her. Keep her face turned toward the camera and evenly lit."
       : "",
     end === "first" ? "This is the first frame of the shot: the moment just before the action starts." : "This is the last frame of the shot: the action has finished and she is settled in place.",
-    "Portrait 9:16, 1080×1920. No text, logos, captions or extra people.",
+    "Portrait 9:16, 1080Ã—1920. No text, logos, captions or extra people.",
   ].filter(Boolean).join(" ");
 }
 
@@ -178,16 +178,17 @@ export class VertexImages {
   }
 
   /**
-   * The identity gate's question (ADR 0056): is the face in the 1080×1920 composite the reference's person?
+   * The identity gate's question (ADR 0056): is the face in the 1080Ã—1920 composite the reference's person?
    * Locate her face (Gemini's own box_2d format, then in stated pixels if that box is implausible or the
    * crop shows no face), crop it with the hair, and compare the crop, not the frame, with the kit's face.
    * A face shorter than `minFacePx` is not judged. Every locate attempt is returned for the record.
    */
-  async checkIdentity(composite: InlineImage, reference: InlineImage, options: { minFacePx?: number } = {}, model = AI_IDENTITY_MODEL): Promise<IdentityVerdict> {
+  async checkIdentity(composite: InlineImage, reference: InlineImage, options: { minFacePx?: number; beforeCall?: () => Promise<void> } = {}, model = AI_IDENTITY_MODEL): Promise<IdentityVerdict> {
     const size = { width: 1080, height: 1920 }, minimum = options.minFacePx ?? MIN_GATE_FACE_PX;
     const bytes = Buffer.from(composite.bytesBase64Encoded, "base64");
     const locate: LocateAttempt[] = [];
     for (const mode of ["grid", "pixels"] as const) {
+      await options.beforeCall?.();
       let located: Located;
       try { located = await this.locateFace(composite, size, mode, model); } catch (error) {
         // A malformed answer is this mode's failure, not the whole check's; a transport error still ends the check.
@@ -204,14 +205,18 @@ export class VertexImages {
       // Too small on the grid may be a misread box: ask in pixels before calling it small.
       if (rect.faceHeightPx < minimum) { attempt.rejected = "face-too-small"; continue; }
       const crop = await cropFacePng(bytes, rect);
+      await options.beforeCall?.();
       const result = await this.generate(model, [{ text: IDENTITY_PROMPT }, inlinePart({ bytesBase64Encoded: crop.toString("base64"), mimeType: "image/png" }), inlinePart(reference)],
         { responseMimeType: "application/json", responseSchema: IDENTITY_RESPONSE_SCHEMA, temperature: 0 });
       const verdict = compareVerdictSchema.parse(jsonFromResponse(result));
       // A crop with no face means the box missed her, not that she is someone else: never score it as identity.
       if (!verdict.faceVisible) { attempt.rejected = "face-not-in-crop"; continue; }
       // Where the face really is, for placing type on the take (ADR 0089 round 3); best effort, never part of the verdict.
-      const refined = verdict.samePerson && verdict.confidence >= IDENTITY_MIN_CONFIDENCE ? await this.refineFace(bytes, located.box, size, model).catch(() => null) : null;
-      if (refined) attempt.refined = refined;
+      if (verdict.samePerson && verdict.confidence >= IDENTITY_MIN_CONFIDENCE) {
+        await options.beforeCall?.();
+        const refined = await this.refineFace(bytes, located.box, size, model).catch(() => null);
+        if (refined) attempt.refined = refined;
+      }
       return { samePerson: verdict.samePerson, confidence: verdict.confidence, eyesAndMouthRendered: verdict.eyesAndMouthRendered, faceHeightPx: rect.faceHeightPx, locate };
     }
     const small = locate.filter(attempt => attempt.rejected === "face-too-small").map(attempt => attempt.faceHeightPx!);
@@ -232,7 +237,7 @@ export class VertexImages {
     return located.box && plausibleFace(located, square) ? boxFromCrop(located.box, rect, size.width, size.height) : null;
   }
 
-  /** One locate call: on the 0–1000 grid, or in pixels of the stated size (read back onto the grid). */
+  /** One locate call: on the 0â€“1000 grid, or in pixels of the stated size (read back onto the grid). */
   async locateFace(image: InlineImage, size: { width: number; height: number }, mode: "grid" | "pixels", model = AI_IDENTITY_MODEL): Promise<Located> {
     const result = await this.generate(model, [{ text: mode === "grid" ? FIND_FACE_PROMPT : findFacePixelsPrompt(size.width, size.height) }, inlinePart(image)],
       { responseMimeType: "application/json", temperature: 0 });

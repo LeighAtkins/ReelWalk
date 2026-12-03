@@ -1,10 +1,11 @@
 import { describe, expect, it, vi } from "vitest";
 
-vi.mock("@reelwalk/db", async importOriginal => ({ ...await importOriginal<Record<string, unknown>>(), prisma: {} }));
+const planRows = vi.hoisted(() => ({ findFirst: vi.fn(), updateMany: vi.fn(), findUniqueOrThrow: vi.fn() }));
+vi.mock("@reelwalk/db", async importOriginal => ({ ...await importOriginal<Record<string, unknown>>(), prisma: { shotPlan: planRows } }));
 vi.mock("./openai", () => ({ structuredAnswer: vi.fn() }));
 vi.mock("./library", async importOriginal => ({ ...await importOriginal<Record<string, unknown>>(), toLibraryAssets: vi.fn() }));
 
-const { planShots, planRequest, takeRequestId, uuidFrom, SHOT_PLAN_INSTRUCTIONS } = await import("./shot-plans");
+const { actOnShotPlan, planShots, planRequest, takeRequestId, uuidFrom, SHOT_PLAN_INSTRUCTIONS } = await import("./shot-plans");
 
 const frame = (description: string, source = "keyframe") => ({ description, source, assetId: null, atMs: null });
 const shot = (id: string, over: Record<string, unknown> = {}) => ({
@@ -56,5 +57,30 @@ describe("the request", () => {
     expect(takeRequestId("p1", "hall", 0)).toBe(takeRequestId("p1", "hall", 0));
     expect(takeRequestId("p1", "hall", 1)).not.toBe(takeRequestId("p1", "hall", 0));
     expect(uuidFrom("x")).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-8[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
+});
+
+describe("storyboard approval", () => {
+  const row = { id: "p", workspaceId: "ws", plan: { version: 1, title: "Tour", look: "Late sun",
+    shots: [{ id: "hall", place: "hall", pov: "eye level", purpose: "feature", motion: "push-in", action: "move forward", seconds: 4,
+      start: { description: "the doorway" }, end: { description: "the hall" } }] },
+    createdAt: new Date(), updatedAt: new Date(), state: {}, budgetCredits: 20 };
+  it.each([["planned", null], ["stopped", null], ["waiting", "draft-review"]])("refuses %s / %s", async (status, waitingFor) => {
+    planRows.updateMany.mockClear();
+    planRows.findFirst.mockResolvedValue({ ...row, status, waitingFor });
+    await expect(actOnShotPlan("ws", "p", { action: "approve_storyboard" })).rejects.toThrow(/waiting for storyboard/);
+    expect(planRows.updateMany).not.toHaveBeenCalled();
+  });
+  it("requires the same storyboard wait at the instant of the write", async () => {
+    planRows.findFirst.mockResolvedValue({ ...row, status: "waiting", waitingFor: "storyboard" });
+    planRows.updateMany.mockResolvedValueOnce({ count: 0 }).mockResolvedValueOnce({ count: 1 });
+    planRows.findUniqueOrThrow.mockResolvedValue({ ...row, status: "running", waitingFor: null, state: { storyboardApproved: true } });
+    const approve = () => actOnShotPlan("ws", "p", { action: "approve_storyboard" });
+    await expect(approve()).rejects.toThrow(/changed/);
+    await expect(approve()).resolves.toMatchObject({ status: "running", state: { storyboardApproved: true } });
+    expect(planRows.updateMany).toHaveBeenLastCalledWith({
+      where: expect.objectContaining({ id: "p", workspaceId: "ws", status: "waiting", waitingFor: "storyboard" }),
+      data: expect.objectContaining({ status: "running", waitingFor: null, state: expect.objectContaining({ storyboardApproved: true }) }),
+    });
   });
 });

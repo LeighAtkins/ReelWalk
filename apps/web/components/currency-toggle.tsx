@@ -10,7 +10,7 @@ import { CURRENCY_COOKIE } from "@/lib/currency";
  * charges the currency the visitor chose; the shown prices change at once by
  * flipping the enclosing scope's `data-currency`.
  */
-export function CurrencyToggle({ initial, className }: { initial: Currency; className?: string }) {
+export function CurrencyToggle({ initial, className, annual }: { initial: Currency; annual?: Record<Currency, boolean>; className?: string }) {
   const [currency, setCurrency] = useState<Currency>(initial);
   const ref = useRef<HTMLParagraphElement>(null);
   const scope = () => ref.current?.closest<HTMLElement>("[data-currency]") ?? null;
@@ -24,6 +24,10 @@ export function CurrencyToggle({ initial, className }: { initial: Currency; clas
   function pick(next: Currency) {
     document.cookie = `${CURRENCY_COOKIE}=${next}; path=/; max-age=31536000; samesite=lax`;
     scope()?.setAttribute("data-currency", next);
+    if (annual && !annual[next]) {
+      const monthly = ref.current?.closest("section")?.querySelector<HTMLInputElement>('input[type="radio"][value="month"]');
+      if (monthly) monthly.checked = true;
+    }
     setCurrency(next);
   }
 

@@ -1,3 +1,4 @@
+import { exportError } from "@/lib/export-error";
 import Link from "next/link";
 import { notFound, redirect } from "next/navigation";
 import { exportProgressText, isActive, reelSources, referencedAssetIds, sourcesCaption, STOCK_SOURCE_LABELS } from "@reelwalk/core";
@@ -5,14 +6,14 @@ import { prisma } from "@reelwalk/db";
 import { retryRenderJob } from "@/app/actions";
 import { AskForChange } from "@/components/ask-for-change";
 import { AutoRefresh } from "@/components/auto-refresh";
-import { CaptionEditor } from "@/components/caption-editor";
+import { DeliveryCaption, DeliveryShare, ExportDeliveryPanel } from "@/components/export-delivery-panel";
 import { FeatureConsent } from "@/components/feature-consent";
 import { FirstExportNudgeCard } from "@/components/first-export-nudge";
 import { BackIcon, DownloadIcon } from "@/components/icons";
-import { ShareButton } from "@/components/share-button";
 import { ShareLink } from "@/components/share-link";
-import { instagramChoiceForSound, instagramSoundAssetId, outputSize, parseReelExportPayload, storyHookMs } from "@reelwalk/core";
+import { instagramChoiceForSound, instagramSoundAssetId, outputSize, reelExportPayloadSchema, storyHookMs } from "@reelwalk/core";
 import { ExportStage, ExportVideo } from "@/components/export-sound";
+import { LegacyReelPublishing } from "@/components/post-to-instagram";
 import { InstagramPublishing } from "@/components/instagram-publishing";
 import { RenderChecksPanel } from "@/components/render-checks";
 import { ReelThread } from "@/components/reel-thread";
@@ -28,8 +29,8 @@ import { appUrl } from "@/lib/app-url";
 import { exportDurationMs, fullReelStoryIssue, storyCutOf } from "@/lib/posting";
 import { outputUrls } from "@/lib/render-jobs";
 import { audioProblemsFrom, ensureChecks, gateFor, withAudio, type ChecksResult } from "@/lib/render-verify";
-import { coverUrls, readTimeline } from "@/lib/reels";
-import { reelAudioTrace } from "@/lib/sound";
+import { coverUrls } from "@/lib/reels";
+import { frozenExportTrace } from "@/lib/frozen-export-trace";
 import { isBillingConfigured, chargeableCurrency, isIntervalAvailable } from "@/lib/stripe";
 import { requestCurrency } from "@/lib/request-currency";
 import { getCurrentUser, mediaScope } from "@/lib/workspace";
@@ -47,15 +48,18 @@ export default async function ExportPage({
   const user = await getCurrentUser();
   const reel = await prisma.reel.findFirst({
     where: { id, workspaceId: user.workspaceId },
-    include: { renderJobs: { orderBy: { createdAt: "desc" }, take: 1, include: { output: true } } },
+    include: { renderJobs: { where: { kind: "REEL" }, orderBy: { createdAt: "desc" }, take: 1, include: { output: true } } },
   });
   if (!reel) notFound();
   // A version picked in the notes thread (ADR 0095): one of this reel's own exports; otherwise the latest.
   const picked = v ? await prisma.renderJob.findFirst({ where: { id: v, reelId: reel.id, workspaceId: user.workspaceId, kind: "REEL" }, include: { output: true } }) : null;
+  if (v && !picked) notFound();
   const job = picked ?? reel.renderJobs[0];
   if (!job) redirect(`/reels/${reel.id}`);
+  const raw = job.payload;
+  const payload = reelExportPayloadSchema.safeParse(raw).data;
   // AI clips carry an "ai-" id and a completed generation record; either marks the reel as AI content.
-  const assetIds = referencedAssetIds(readTimeline(reel.timeline));
+  const assetIds = payload ? referencedAssetIds(payload.timeline) : [];
   const aiContent = assetIds.some((assetId) => assetId.startsWith("ai-"))
     || (await prisma.aiGeneration.count({ where: { workspaceId: user.workspaceId, status: "SUCCEEDED", assetId: { in: assetIds } } })) > 0;
   // Sources (ADR 0070): the stock clips the reel uses, with their licence, read off the assets' own columns.
@@ -63,20 +67,21 @@ export default async function ExportPage({
     where: { id: { in: assetIds }, sourceUrl: { not: null }, ...mediaScope(user.workspaceId) },
     select: { id: true, sourceUrl: true, license: true, attribution: true, createdAt: true },
   });
-  const sources = reelSources(readTimeline(reel.timeline), Object.fromEntries(stockAssets.map((asset) => [asset.id, asset])));
+  const sources = payload ? reelSources(payload.timeline, Object.fromEntries(stockAssets.map((asset) => [asset.id, asset]))) : [];
 
   const [urls, [cover], base, instagram, { plan, id: planId, comped }, aiUsage] = await Promise.all([
     outputUrls(job),
-    coverUrls([readTimeline(reel.timeline)]),
+    coverUrls(payload ? [payload.timeline] : []),
     appUrl(),
     prisma.socialAccount.findUnique({ where: { workspaceId_provider: { workspaceId: user.workspaceId, provider: "instagram" } }, select: { username: true } }),
     workspacePlan(user.workspaceId),
     aiEditUsage(user.workspaceId),
   ]);
-  const payload = parseReelExportPayload(job.payload);
-  const output = payload.output;
+  const rawOutput = raw && typeof raw === "object" && "output" in raw ? raw.output : null;
+  const width = rawOutput && typeof rawOutput === "object" && "width" in rawOutput ? rawOutput.width : null;
+  const dimensions = width === 720 || width === 1080 ? outputSize(width) : null;
   // The Instagram sound the reel was edited to (ADR 0019), from the asset's own record.
-  const soundAssetId = instagramSoundAssetId(payload);
+  const soundAssetId = payload ? instagramSoundAssetId(payload) : null;
   const soundAsset = soundAssetId
     ? await prisma.mediaAsset.findFirst({
         where: { id: soundAssetId, workspaceId: user.workspaceId, instagramAudioId: { not: null } },
@@ -85,7 +90,7 @@ export default async function ExportPage({
     : null;
   // The audio trace (ADR 0066), read once here: the recommended post volumes go into the sound choice Post and
   // Schedule store, its problems into the checks, and the strip draws it without a second request.
-  const trace = urls ? await reelAudioTrace(user.workspaceId, reel.id).catch(() => null) : null;
+  const trace = urls && payload ? await frozenExportTrace(job.id, payload, job.output?.objectKey) : null;
   const reelSound = soundAsset?.instagramAudioId
     ? instagramChoiceForSound({ audioId: soundAsset.instagramAudioId, title: soundAsset.instagramTitle ?? soundAsset.fileName, artist: soundAsset.instagramArtist }, trace?.recommended)
     : null;
@@ -107,7 +112,7 @@ export default async function ExportPage({
   const progress = exportProgressText(job, new Date());
   // Stories (ADR 0065): the cut already made for this export, and whether the whole reel fits a story.
   const storyCut = urls ? await storyCutOf(user.workspaceId, job.id) : null;
-  const story = { hookMs: storyHookMs(payload.timeline), cut: storyCut ? { status: storyCut.status } : null, fullIssue: fullReelStoryIssue(job), durationMs: exportDurationMs(job) };
+  const story = payload ? { hookMs: storyHookMs(payload.timeline), cut: storyCut ? { status: storyCut.status } : null, fullIssue: fullReelStoryIssue(job), durationMs: exportDurationMs(job) } : null;
   // The render checks (ADR 0071) the worker stored beside the export. Only what is stored: an older
   // export's checks are computed on Run checks (or by an agent on the route), never on a page load.
   const stored: ChecksResult | null = urls
@@ -136,6 +141,7 @@ export default async function ExportPage({
         <span className="muted small">{reel.title}</span>
       </header>
 
+      <ExportDeliveryPanel key={reel.id} reelId={reel.id} initial={reel.caption}>
       <ExportStage>
         <section className="export" data-testid="export" data-status={job.status}>
           <div className="export-frame">
@@ -155,7 +161,7 @@ export default async function ExportPage({
                   ) : (
                     <>
                       <strong>Failed</strong>
-                      <span className="small">{job.error ?? "The render did not finish."}</span>
+                      <span className="small">{exportError(job.error)}</span>
                     </>
                   )}
                 </span>
@@ -168,25 +174,27 @@ export default async function ExportPage({
               <div>
                 <h1>Ready for Instagram</h1>
                 <p className="muted" style={{ marginTop: 6 }}>
-                  {outputSize(output.width).width}×{outputSize(output.width).height} MP4, 30 fps. Share it to Instagram from your phone, download it, or send a link anyone can open.
-                  {output.watermark ? " Free exports carry a small ReelWalk mark; the Agent plan removes it and exports at full size." : ""}
+                  {dimensions ? `${dimensions.width}×${dimensions.height} MP4, 30 fps.` : "Export dimensions unavailable."} Share it to Instagram from your phone, download it, or send a link anyone can open.
+                  {!payload && " The original timeline, audio mix and AI provenance are unavailable for this export."}
+                  {payload?.output.watermark ? " Free exports carry a small ReelWalk mark; the Agent plan removes it and exports at full size." : ""}
                 </p>
               </div>
               <div className="export-actions">
-                {instagram && plan.instagram ? (
-                  <InstagramPublishing jobId={job.id} username={instagram.username} live={isInstagramConfigured() || isFakeInstagram()} reelSound={reelSound} scheduledSound={scheduledSound} aiContent={aiContent} story={story} blocked={gate.blocked ? gate.reasons : null} />
+                {instagram && plan.instagram && story ? (
+                  <InstagramPublishing key={job.id} jobId={job.id} username={instagram.username} live={isInstagramConfigured() || isFakeInstagram()} reelSound={reelSound} scheduledSound={scheduledSound} aiContent={aiContent} story={story} blocked={gate.blocked ? gate.reasons : null} />
                 ) : null}
+                {instagram && plan.instagram && !story && <LegacyReelPublishing initialAudio={scheduledSound} key={job.id} jobId={job.id} username={instagram.username} live={isInstagramConfigured() || isFakeInstagram()} blocked={gate.blocked ? gate.reasons : null} />}
                 {planId === "FREE" && isInstagramConfigured() ? (
                   <Link className="btn btn-quiet export-upsell" href="/account#plan" prefetch={false}>
                     Post straight to Instagram with Agent
                   </Link>
                 ) : null}
-                <ShareButton url={urls.playUrl} fileName={`${reel.title}.mp4`} caption={reel.caption} />
+                <DeliveryShare key={job.id} url={urls.playUrl} fileName={`${reel.title}.mp4`} />
                 <a className="btn btn-quiet" href={urls.downloadUrl} download>
                   <DownloadIcon size={18} />
                   Download
                 </a>
-                <ShareLink reelId={reel.id} initialUrl={reel.shareToken ? `${base}/r/${reel.shareToken}` : null} />
+                <ShareLink older={job.id !== reel.renderJobs[0]?.id} reelId={reel.id} initialUrl={reel.shareToken ? `${base}/r/${reel.shareToken}` : null} />
                 <Link className="btn btn-quiet" href={`/reels/${reel.id}`} prefetch={false}>
                   Keep editing
                 </Link>
@@ -195,10 +203,10 @@ export default async function ExportPage({
                   Variants
                 </Link>
               </div>
-              {nudge ? <FirstExportNudgeCard nudge={nudge} /> : null}
+              {nudge ? <FirstExportNudgeCard workspaceId={user.workspaceId} nudge={nudge} /> : null}
               {verification ? <RenderChecksPanel jobId={job.id} reelId={reel.id} result={verification} /> : null}
               {/* The mix, seen and heard (ADR 0066): loudness, beats, cuts, speech, the recommended sound volume, and a preview at that level. */}
-              <MixPreview reelId={reel.id} sound={reelSound} initial={trace} />
+              {trace && <MixPreview key={job.id} jobId={job.id} sound={reelSound} initial={trace} />}
             </>
           ) : job.status === "FAILED" ? (
             <form action={retryRenderJob} className="export-actions">
@@ -225,7 +233,7 @@ export default async function ExportPage({
 
           {urls && isAiAvailable() && user.workspace.aiGeneration !== "off" ? <AskForChange reelId={reel.id} usage={aiUsage} /> : null}
 
-          <CaptionEditor reelId={reel.id} initial={reel.caption} />
+          <DeliveryCaption reelId={reel.id} initial={reel.caption} />
 
           {sources.length > 0 ? (
             <section className="export-sources" data-testid="export-sources">
@@ -262,6 +270,7 @@ export default async function ExportPage({
           ) : null}
         </section>
       </ExportStage>
+      </ExportDeliveryPanel>
     </main>
   );
 }

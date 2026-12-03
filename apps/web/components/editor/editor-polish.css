@@ -1,0 +1,38 @@
+.editor .ruler {
+  height: 48px;
+}
+
+.editor .timeline-zoom {
+  box-sizing: border-box;
+  top: 0;
+  height: 48px;
+  align-items: center;
+  gap: 6px;
+}
+
+.editor .timeline-zoom button {
+  min-width: 44px;
+  min-height: 44px;
+}
+
+.editor .sheet .sheet-handle {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  background: var(--ink-deep);
+  box-shadow: 0 -12px 0 var(--ink-deep);
+}
+
+.editor .save-recovery {
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.editor .timeline-scroll {
+  touch-action: pan-x pan-y;
+}
+
+.editor .lane[aria-label="Text overlays"] {
+  max-height: clamp(120px, 28vh, 240px);
+  overflow-y: auto;
+}

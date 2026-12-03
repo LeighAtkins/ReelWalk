@@ -8,11 +8,12 @@ const m = vi.hoisted(() => ({
   verify: vi.fn<(...args: any[]) => any>(),
   over: false,
   seenUser: undefined as string | undefined,
+  media: vi.fn().mockResolvedValue([]),
   count: vi.fn<(...args: any[]) => any>(),
 }));
 vi.mock("./oauth-store", () => ({ verifyAccessToken: m.verify }));
 vi.mock("../throttle", () => ({ overLimit: async () => m.over, countAttempt: async () => undefined }));
-vi.mock("@reelwalk/db", () => ({ prisma: { reel: { count: m.count, findMany: async () => [] } } }));
+vi.mock("@reelwalk/db", () => ({ prisma: { mediaAsset: { findMany: m.media, count: m.count }, reel: { count: m.count, findMany: async () => [] } } }));
 vi.mock("../reel-command", () => ({ loadReel: async () => null, applyReelCommand: async () => null }));
 vi.mock("../save-reel", () => ({ saveReelFor: async () => null }));
 vi.mock("../library", () => ({ toLibraryAssets: async () => [] }));
@@ -151,4 +152,9 @@ describe("tools/call", () => {
     await call(rpc("tools/call", { name: "list_reels", arguments: {} }));
     expect(actingUser()).toBeUndefined();
   });
+});
+
+it.each([false, true])("excludes reference assets with includeStarter=%s", async includeStarter => {
+  await call(rpc("tools/call", { name: "list_media", arguments: { includeStarter } }));
+  expect(m.media).toHaveBeenCalledWith(expect.objectContaining({ where: expect.objectContaining({ styleReference: { is: null } }) }));
 });

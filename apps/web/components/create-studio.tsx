@@ -3,10 +3,11 @@
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import { acceptFor, DEFAULT_VOICE, VOICES } from "@reelwalk/core";
+import { availableSlots, CREATE_MEDIA_LIMIT } from "@/lib/upload-selection";
 import { uploadFile } from "./editor/upload";
 import { SparkIcon } from "./icons";
 
-type Upload = { name: string; progress: number; assetId: string | null; error: string | null };
+type Upload = { id: string; file: File; progress: number; assetId: string | null; error: string | null };
 type Option = { reelId: string; title: string; angle: string; noteId: string };
 type ThreadState = {
   working: { reply: string } | null;
@@ -34,22 +35,34 @@ function stage(thread: ThreadState | null, noteId: string): { label: string; don
 
 function OptionCard({ option }: { option: Option }) {
   const [thread, setThread] = useState<ThreadState | null>(null);
+  const [statusError, setStatusError] = useState("");
   const current = stage(thread, option.noteId);
 
   useEffect(() => {
-    if (current.done) return;
-    let stopped = false;
+    if (current.done || statusError) return;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout>;
+    let failures = 0;
     const poll = async () => {
-      const answer = await fetch(`/api/reels/${option.reelId}/notes`, { cache: "no-store" }).then((response) => (response.ok ? response.json() : null)).catch(() => null);
-      if (!stopped && answer?.ok) setThread(answer as ThreadState);
+      try {
+        const response = await fetch(`/api/reels/${option.reelId}/notes`, { cache: "no-store", signal: controller.signal });
+        if (controller.signal.aborted) return;
+        if ([401, 403].includes(response.status)) { setStatusError("Sign in again to check this video."); return; }
+        if (!response.ok) throw Error();
+        const answer = await response.json();
+        if (!answer.ok) throw Error();
+        if (controller.signal.aborted) return;
+        setThread(answer);
+        failures = 0;
+      } catch {
+        if (controller.signal.aborted) return;
+        if (++failures >= 3) { setStatusError("Video status is unavailable."); return; }
+      }
+      timer = setTimeout(poll, 4000);
     };
     void poll();
-    const timer = setInterval(poll, 4000);
-    return () => {
-      stopped = true;
-      clearInterval(timer);
-    };
-  }, [option.reelId, current.done]);
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [option.reelId, current.done, statusError]);
 
   return (
     <li className="card create-option" data-testid="create-option" data-done={current.done ? "true" : "false"}>
@@ -63,10 +76,11 @@ function OptionCard({ option }: { option: Option }) {
           <p className="small muted">{option.angle}</p>
           <p className="create-option-title">{option.title}</p>
           <p className={current.failed ? "error small" : "small"} role="status">
-            {current.label}
+            {statusError || current.label}
           </p>
         </div>
       </div>
+      {statusError && <button onClick={() => setStatusError("")}>Retry status</button>}
       {current.reply ? <p className="small muted">{current.reply}</p> : null}
       <div className="create-option-actions">
         {current.exportId ? (
@@ -104,19 +118,51 @@ export function CreateStudio({ available, voices }: { available: boolean; voices
   const [options, setOptions] = useState<Option[]>([]);
   const uploading = uploads.some((upload) => !upload.assetId && !upload.error);
 
+  const failed = uploads.filter(row => row.error).length;
+
+  const queue = useRef<Upload[]>([]);
+  const active = useRef(new Map<string, AbortController>());
+  useEffect(() => () => {
+    queue.current = [];
+    active.current.forEach(controller => controller.abort());
+  }, []);
+
+  function drain() {
+    while (active.current.size < 3 && queue.current.length) {
+      const row = queue.current.shift()!;
+      const controller = new AbortController();
+      active.current.set(row.id, controller);
+      const patch = (next: Partial<Upload>) => setUploads(list => list.map(item => item.id === row.id ? { ...item, ...next } : item));
+      void uploadFile(row.file, progress => patch({ progress }), { signal: controller.signal })
+        .then(asset => patch({ assetId: asset.id, progress: 1 }))
+        .catch(reason => patch({ error: reason instanceof Error ? reason.message : "Upload failed" }))
+        .finally(() => { active.current.delete(row.id); drain(); });
+    }
+  }
+
+  function send(row: Upload) {
+    setUploads(list => list.map(item => item.id === row.id ? { ...item, error: null, progress: 0 } : item));
+    queue.current.push(row);
+    drain();
+  }
+
+  function remove(id: string) {
+    queue.current = queue.current.filter(row => row.id !== id);
+    active.current.get(id)?.abort();
+    setUploads(list => list.filter(row => row.id !== id));
+  }
+
   function addFiles(files: File[]) {
-    const start = uploads.length;
-    setUploads((list) => [...list, ...files.map((file) => ({ name: file.name, progress: 0, assetId: null, error: null }))]);
-    files.forEach((file, offset) => {
-      const index = start + offset;
-      const patch = (next: Partial<Upload>) => setUploads((list) => list.map((upload, at) => (at === index ? { ...upload, ...next } : upload)));
-      uploadFile(file, (progress) => patch({ progress }))
-        .then((asset) => patch({ assetId: asset.id, progress: 1 }))
-        .catch((reason: unknown) => patch({ error: reason instanceof Error ? reason.message : "Upload failed" }));
-    });
+    const accepted = files.slice(0, availableSlots(CREATE_MEDIA_LIMIT, uploads.length));
+    const skipped = files.length - accepted.length;
+    setNotice(skipped ? `Skipped ${skipped} extra files. Choose up to ${CREATE_MEDIA_LIMIT} photos.` : null);
+    const rows = accepted.map(file => ({ id: crypto.randomUUID(), file, progress: 0, assetId: null, error: null }));
+    setUploads(list => [...list, ...rows]);
+    rows.forEach(send);
   }
 
   async function submit() {
+    if (uploading || failed || busy) return;
     setBusy(true);
     setError(null);
     setNotice(null);
@@ -200,11 +246,13 @@ export function CreateStudio({ available, voices }: { available: boolean; voices
           }}
         />
       </label>
+      <p role="status">{uploads.length} / {CREATE_MEDIA_LIMIT} photos</p>
+      {notice && <p role="status">{notice}</p>}
       {uploads.length ? (
         <ul className="create-uploads small">
-          {uploads.map((upload, index) => (
-            <li key={`${upload.name}-${index}`}>
-              {upload.name}: {upload.error ? <span className="error">{upload.error}</span> : upload.assetId ? "ready" : `${Math.round(upload.progress * 100)}%`}
+          {uploads.map((upload) => (
+            <li key={upload.id}>
+              {upload.file.name}: {upload.error ? <><span className="error">{upload.error}</span> <button type="button" onClick={() => send(upload)}>Retry</button></> : upload.assetId ? "ready" : `${Math.round(upload.progress * 100)}%`} <button type="button" disabled={busy} onClick={() => remove(upload.id)}>Remove</button>
             </li>
           ))}
         </ul>
@@ -243,13 +291,14 @@ export function CreateStudio({ available, voices }: { available: boolean; voices
       <button
         type="button"
         className="btn btn-block"
-        disabled={!available || busy || uploading || idea.trim().length < 10}
+        disabled={!available || busy || uploading || failed > 0 || idea.trim().length < 10}
         onClick={submit}
         data-testid="create-submit"
       >
         <SparkIcon size={18} />
         {busy ? "Starting…" : uploading ? "Uploading…" : count === 1 ? "Make the video" : `Make ${count} videos`}
       </button>
+      {failed > 0 && <p role="status">Retry or remove {failed} failed photos before creating</p>}
       <p className="small muted">Each video uses one of this month's AI requests. Nothing is posted until you post it.</p>
       {!available ? <p className="error small">Create needs AI, which is off for this workspace or not set up here.</p> : null}
       {error ? (

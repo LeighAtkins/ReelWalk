@@ -21,25 +21,30 @@ import styles from "./landing.module.css";
  */
 export type PricingViewer =
   | { signedIn: false; /** The visitor's utm and click ids (ADR 0080), carried on to sign-up. */ attribution?: Attribution | null }
-  | { signedIn: true; currentPlan: PlanId; billingOn: boolean; yearlyOn: boolean };
+  | { signedIn: true; owner: boolean; currentPlan: PlanId; billingOn: boolean; demo: boolean; workspaceId: string; studio: string };
 
 export function PricingSection({
   viewer,
+  standalone = false,
   id = "pricing",
   currency,
   offered,
+  annual = { aud: true, usd: true },
 }: {
   viewer: PricingViewer;
+  standalone?: boolean;
   id?: string;
   /** The currency the scope starts on, and the ones on sale (the toggle shows only with two). */
   currency: Currency;
   offered: Currency[];
+  annual?: Record<Currency, boolean>;
 }) {
-  const yearlyOn = viewer.signedIn ? viewer.yearlyOn : true;
+  const Heading = standalone ? "h1" : "h2";
+  const yearlyOn = (!viewer.signedIn || viewer.billingOn) && offered.some((option) => annual[option]);
   return (
-    <section className={styles.pricing} id={id} aria-labelledby={`${id}-title`} data-testid="pricing">
+    <section data-annual-aud={annual.aud} data-annual-usd={annual.usd} className={styles.pricing} id={id} aria-labelledby={`${id}-title`} data-testid="pricing">
       <div className={styles.pricingHead}>
-        <h2 id={`${id}-title`}>Plans</h2>
+        <Heading id={`${id}-title`}>Plans</Heading>
         <p className={styles.lede}>Start free, no card. Pay when the agents start asking for the next one.</p>
         {yearlyOn ? (
           <fieldset className={styles.interval} data-testid="interval">
@@ -52,7 +57,7 @@ export function PricingSection({
             ))}
           </fieldset>
         ) : null}
-        {offered.length > 1 ? <CurrencyToggle initial={currency} className={styles.currency} /> : null}
+        {offered.length > 1 ? <CurrencyToggle initial={currency} annual={annual} className={styles.currency} /> : null}
       </div>
       <ul className={styles.plans}>
         {PLAN_IDS.map((planId) => (
@@ -150,6 +155,8 @@ function PlanAction({ plan, viewer, yearlyOn }: { plan: PlanDef; viewer: Pricing
   if (viewer.currentPlan === plan.id) {
     return <p className={styles.current}>Your studio is on {plan.name}.</p>;
   }
+  if (viewer.demo) return <Link href="/signup" className="btn btn-block">Create your own studio</Link>;
+  if (!viewer.owner) return <p className={styles.current}>Ask your studio owner to change the plan.</p>;
   if (!paid) {
     return (
       <Link href="/account" className="btn btn-quiet btn-block">
@@ -164,10 +171,11 @@ function PlanAction({ plan, viewer, yearlyOn }: { plan: PlanDef; viewer: Pricing
     <>
       {BILLING_INTERVALS.filter((interval) => interval === "month" || yearlyOn).map((interval) => (
         <form key={interval} action={startCheckout} className={interval === "year" ? styles.yearly : styles.monthly}>
+          <input type="hidden" name="workspaceId" value={viewer.workspaceId} />
           <input type="hidden" name="plan" value={plan.id} />
           <input type="hidden" name="interval" value={interval} />
           <SubmitButton className={`btn btn-block ${plan.id === "AGENT" ? "" : "btn-quiet"}`} pendingLabel="Opening checkout…">
-            {interval === "year" ? `Get ${plan.name}, yearly` : `Get ${plan.name}`}
+            {interval === "year" ? `Get ${plan.name}, yearly` : `Get ${plan.name}`} for {viewer.studio}
           </SubmitButton>
         </form>
       ))}

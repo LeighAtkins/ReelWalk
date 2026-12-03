@@ -118,6 +118,7 @@ export async function createShotPlan(user: { id: string; workspaceId: string }, 
   const reference = input.referenceId ? await prisma.styleReference.findFirst({ where: { id: input.referenceId, workspaceId: user.workspaceId, status: "ready" }, select: { recipe: true } }) : null;
   if (input.referenceId && !reference) throw new ShotPlanError("That style reference is not ready in this workspace.");
   const recipe = reference ? styleRecipeSchema.safeParse(reference.recipe).data : undefined;
+  if (reference && !recipe) throw new ShotPlanError("Reference unavailable. Continue without style reference or select another.");
   const assets = input.mediaIds?.length ? await prisma.mediaAsset.findMany({
     where: { id: { in: input.mediaIds.slice(0, 20) }, kind: { in: ["IMAGE", "VIDEO"] }, ...mediaScope(user.workspaceId) },
     select: { id: true, fileName: true, room: true, kind: true, durationMs: true },
@@ -169,7 +170,21 @@ export async function actOnShotPlan(workspaceId: string, id: string, act: PlanAc
   const row = await prisma.shotPlan.findFirst({ where: { id, workspaceId } });
   if (!row) throw new ShotPlanError("That plan is not in this workspace.");
   const view = planView(row);
-  const save = async (data: Record<string, unknown>) => planView(await prisma.shotPlan.update({ where: { id: row.id }, data: { ...data, nextRunAt: new Date() } }));
+  const save = async (data: Record<string, unknown>) => {
+    const now = new Date();
+    const stopping = act.action === "stop";
+    const result = await prisma.shotPlan.updateMany({
+      where: {
+        id, workspaceId, status: row.status, waitingFor: row.waitingFor,
+        ...(stopping ? {} : { updatedAt: row.updatedAt, OR: [{ leaseToken: null }, { leaseUntil: { lt: now } }] }),
+      },
+      data: { ...data, nextRunAt: now, ...(stopping ? {} : { leaseToken: null, leaseUntil: null }) },
+    });
+    if (!result.count) throw new ShotPlanError("The plan changed or its worker is finishing. Refresh and try again.");
+    return planView(await prisma.shotPlan.findUniqueOrThrow({ where: { id } }));
+  };
+  const reviewingShot = (shotId: string) => view.status === "done" || view.status === "waiting" &&
+    ["draft-review", `take-approval:${shotId}`, `take-failed:${shotId}`, `budget:${shotId}`].includes(view.waitingFor ?? "");
   switch (act.action) {
     case "start": {
       if (planBlocked(view.issues)) throw new ShotPlanError("Fix the plan's continuity errors first (edit the plan).");
@@ -178,18 +193,23 @@ export async function actOnShotPlan(workspaceId: string, id: string, act: PlanAc
       return save({ status: "running", waitingFor: null, error: null });
     }
     case "approve_storyboard":
+      if (view.status !== "waiting" || view.waitingFor !== "storyboard") throw new ShotPlanError("The plan must be waiting for storyboard approval.");
       return save({ state: { ...view.state, storyboardApproved: true } as never, status: "running", waitingFor: null });
     case "accept_take":
+      if (!reviewingShot(act.shotId) || !view.state.shots[act.shotId]?.takes.length) throw new ShotPlanError("This shot is not available for take review.");
       return save({ state: acceptTake(view.state, act.shotId, act.aiShotId) as never, status: "running", waitingFor: null });
     case "redo":
+      if (!reviewingShot(act.shotId) || !view.state.shots[act.shotId]?.takes.length) throw new ShotPlanError("This shot is not available for take review.");
       return save({ state: requestRedo(view.plan, view.state, act.shotId, act.note?.slice(0, 400)).state as never, status: "running", waitingFor: null });
     case "stop":
+      if (!["running", "waiting"].includes(view.status)) throw new ShotPlanError("Only an active plan can be stopped.");
       return save({ status: "stopped", waitingFor: null });
     case "finalize":
       // The owner confirmed the whole draft reel (ADR 0105): every shot is made again at full resolution and checked.
-      if (view.waitingFor !== "draft-review") throw new ShotPlanError("Finalise once the draft reel is assembled and waiting for your review.");
+      if (view.status !== "waiting" || view.waitingFor !== "draft-review") throw new ShotPlanError("Finalise once the draft reel is assembled and waiting for your review.");
       return save({ state: finalizePlan(view.plan, view.state) as never, status: "running", waitingFor: null });
     case "edit": {
+      if (!["planned", "stopped", "failed"].includes(view.status) && !(view.status === "waiting" && view.waitingFor === "storyboard")) throw new ShotPlanError("Stop the plan before editing it.");
       if (Object.values(view.state.shots).some((s) => s.takes.length > 0)) throw new ShotPlanError("Takes have been made; redo a shot instead of editing the plan.");
       const plan = shotPlanSchema.parse(act.plan);
       // A keyframe already made stays only if its words did not change.

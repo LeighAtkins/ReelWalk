@@ -1,3 +1,4 @@
+import { aiVideoConfigured } from "@/lib/ai-video";
 import Link from "next/link";
 import { prisma } from "@reelwalk/db";
 import { pickAttribution } from "@/lib/attribution";
@@ -29,13 +30,18 @@ export default async function HomePage({ searchParams }: { searchParams: Promise
   return <ReelsHome searchParams={searchParams} />;
 }
 
-async function ReelsHome({ searchParams }: { searchParams: Promise<{ welcome?: string }> }) {
-  const { welcome } = await searchParams;
+async function ReelsHome({ searchParams }: { searchParams: Promise<{ welcome?: string; before?: string; afterId?: string }> }) {
+  const { welcome, before, afterId } = await searchParams;
   const user = await getCurrentUser();
-  const reels = await prisma.reel.findMany({
-    where: { workspaceId: user.workspaceId },
-    orderBy: { updatedAt: "desc" },
-    take: 60,
+  const beforeDate = typeof before === "string" ? new Date(before) : null;
+  const cursor = beforeDate && Number.isFinite(beforeDate.getTime()) && beforeDate.toISOString() === before && typeof afterId === "string" && afterId.trim().length > 0 && afterId.length <= 128 ? { date: beforeDate, id: afterId } : null;
+  const page = await prisma.reel.findMany({
+    where: {
+      workspaceId: user.workspaceId,
+      ...(cursor && { OR: [{ updatedAt: { lt: cursor.date } }, { updatedAt: cursor.date, id: { lt: cursor.id } }] }),
+    },
+    orderBy: [{ updatedAt: "desc" }, { id: "desc" }],
+    take: 61,
     include: { renderJobs: { orderBy: { createdAt: "desc" }, take: 1, select: { status: true } } },
   });
   const [librarySize, songs] = await Promise.all([
@@ -48,13 +54,15 @@ async function ReelsHome({ searchParams }: { searchParams: Promise<{ welcome?: s
     select: { id: true, name: true, _count: { select: { media: true } } },
     take: 3,
   });
+  const reels = page.slice(0, 60);
+  const last = reels.at(-1);
   const timelines = reels.map((reel) => readTimeline(reel.timeline));
   const covers = await coverUrls(timelines);
   const now = new Date();
 
   return (
     <>
-      <main className="shell shell-home">
+      <main id="main-content" tabIndex={-1} className="shell shell-home">
         <header className="shell-head">
           <span className="brand">
             <BrandMark />
@@ -78,12 +86,13 @@ async function ReelsHome({ searchParams }: { searchParams: Promise<{ welcome?: s
           </p>
         ) : null}
 
-        <NewReelPicker librarySize={librarySize} tours={tours.map((tour) => ({ id: tour.id, name: tour.name, rooms: tour._count.media }))} />
+        <NewReelPicker workspaceId={user.workspaceId} aiVideoAvailable={user.workspace.aiGeneration !== "off" && aiVideoConfigured()} returning={Boolean(cursor) || reels.length > 0} librarySize={librarySize} tours={tours.map((tour) => ({ id: tour.id, name: tour.name, rooms: tour._count.media }))} />
 
-        {reels.length === 0 ? (
+        {cursor ? <Link href="/#your-reels" className="link back-link">Back to latest reels</Link> : null}
+        {reels.length === 0 && !cursor ? (
           <p className="home-empty">Reels you make show up here. Each one saves as you edit, so you can stop and come back.</p>
         ) : (
-          <h2 className="home-section">Your reels</h2>
+          <h2 id="your-reels" className="home-section">{cursor ? "Older reels" : "Your reels"}</h2>
         )}
         <ul className="reel-grid">
           {reels.map((reel, index) => {
@@ -117,6 +126,12 @@ async function ReelsHome({ searchParams }: { searchParams: Promise<{ welcome?: s
             );
           })}
         </ul>
+        {cursor && !last ? <p className="muted">You have reached the end of your reels.</p> : null}
+        {page.length > 60 && last ? (
+          <Link className="btn btn-quiet" href={`/?before=${last.updatedAt.toISOString()}&afterId=${encodeURIComponent(last.id)}#your-reels`}>
+            Load older reels
+          </Link>
+        ) : null}
       </main>
       <TabBar />
     </>

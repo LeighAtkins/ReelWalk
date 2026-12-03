@@ -137,7 +137,7 @@ test("a second tab cannot silently overwrite the first", async ({ page, context 
   await other.getByTestId("clip").first().click();
   await other.getByRole("button", { name: "Duplicate" }).click();
   await expect(other.getByTestId("conflict-banner")).toContainText("changed in another tab");
-  await other.getByRole("button", { name: "Reload" }).click();
+  await other.getByRole("button", { name: "Discard mine and load latest" }).click();
   await expect(other.getByTestId("clip")).toHaveCount(1);
 });
 

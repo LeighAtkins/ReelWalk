@@ -20,7 +20,11 @@ export async function copyText(text: string): Promise<boolean> {
   document.body.appendChild(field);
   field.select();
   field.setSelectionRange(0, text.length);
-  const copied = document.execCommand("copy");
-  field.remove();
-  return copied;
+  try {
+    return document.execCommand("copy");
+  } catch {
+    return false;
+  } finally {
+    field.remove();
+  }
 }

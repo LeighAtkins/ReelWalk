@@ -4527,6 +4527,19 @@ input.inspect-scrub {
 }
 
 /* The workspace switcher (ADR 0079): one line in the reels header, a list under it. */
+.account-workspace-name, .welcome, .ws-list, .ws-switch-row, .readable, .pricing-shell {
+  overflow-wrap: anywhere;
+}
+.ws-list .btn, .readable #plan .btn, .readable #credits .btn, .pricing-shell .btn {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  max-width: 100%;
+}
+.back-link {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+}
 .ws-switch { position: relative; min-width: 0; }
 .ws-switch > summary {
   list-style: none;
@@ -4547,6 +4560,7 @@ input.inspect-scrub {
 .ws-switch > summary::-webkit-details-marker { display: none; }
 .ws-switch > summary::after { content: "\25BE"; color: var(--muted); }
 .ws-switch-list {
+  max-width: calc(100vw - 24px);
   position: absolute;
   right: 0;
   z-index: 30;
@@ -4884,3 +4898,87 @@ input.inspect-scrub {
   flex-wrap: wrap;
   gap: 8px;
 }
+
+
+.skip-link {
+  position: fixed;
+  top: max(8px, var(--safe-top));
+  left: 12px;
+  z-index: 1000;
+  transform: translateY(calc(-100% - 100px));
+  padding: 12px 18px;
+  border-radius: var(--radius-m);
+  background: var(--paper);
+  color: var(--ink);
+}
+.skip-link:focus { transform: none; }
+
+.shell.pricing-shell { width: min(100%, 1040px); }
+.auth .link, .legal footer .link, .account-jumps a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+}
+.account-workspace-name { font-size: 1.2rem; }
+.account-jumps {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 16px;
+  margin-bottom: 16px;
+  border-block: 1px solid var(--line);
+  font-size: .9rem;
+}
+.create-options { grid-column: 1 / -1; }
+.create-options summary {
+  width: fit-content;
+  padding: 12px 0;
+  min-height: 44px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.create-options .start-more, .create-options .start-tours { margin-top: 12px; }
+@media (min-width: 720px) {
+  .shell-home .create-options .start-more { grid-template-columns: repeat(3, 1fr); }
+}
+
+.studio-nav-space { height: calc(64px + var(--safe-bottom)); }
+.studio-trigger {
+  background: transparent;
+  border: 0;
+  font-family: inherit;
+  cursor: pointer;
+}
+.studio-trigger[data-active="true"] { color: var(--paper); background: var(--ink); }
+.studio-dialog {
+  position: fixed;
+  inset: auto 0 calc(12px + var(--safe-bottom));
+  width: min(calc(100% - 24px), 420px);
+  margin: 0 auto;
+  max-height: 85dvh;
+  padding: 0;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius-l);
+  background: var(--ink-deep);
+  color: var(--paper);
+}
+.studio-dialog::backdrop { background: rgb(0 0 0 / 58%); }
+.studio-panel { display: grid; padding: 16px; }
+.studio-panel header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin-bottom: 8px;
+}
+.studio-panel header h2 { margin: 0; }
+.studio-panel a {
+  display: flex;
+  align-items: center;
+  min-height: 48px;
+  padding: 0 12px;
+  text-decoration: none;
+}
+.studio-panel a:is(:hover, :focus-visible, [aria-current="page"]) {
+  background: var(--ink);
+  color: var(--paper);
+}
+.studio-panel a:last-child { border-top: 1px solid var(--line); }

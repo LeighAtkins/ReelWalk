@@ -2,8 +2,10 @@
 
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
-import { INSTAGRAM, parseInstagramAudioChoice, POST_SPACING_MS, publishAtProblem, spacingWarning, zonedLocalToUtc } from "@reelwalk/core";
-import { cancelScheduledPost as cancelPost, prisma, setScheduledPostAudio } from "@reelwalk/db";
+import { postOnce, postRequestId } from "@/lib/post-request";
+import { publicationCaptionProblem } from "@/lib/publication-caption";
+import { parseInstagramAudioChoice, POST_SPACING_MS, publishAtProblem, spacingWarning, zonedLocalToUtc } from "@reelwalk/core";
+import { prisma, setScheduledPostAudio } from "@reelwalk/db";
 import { mediaUrl } from "@/lib/storage";
 import { ensureStoryCut, postableJob, reelPostData, storyPostData } from "@/lib/posting";
 import { postingProblem } from "@/lib/scheduled-posts";
@@ -43,8 +45,10 @@ async function neighbours(workspaceId: string, publishAt: Date, except: string[]
  * the viewer's time zone, and with `story` (the default) a story cut of its
  * opening right after it. The caption is the reel's, as saved right now.
  */
-export async function schedulePost(input: {
+type ScheduleInput = {
+  requestId?: string;
   jobId: string;
+  caption?: string;
   local: string;
   timeZone: string;
   audio?: unknown;
@@ -52,8 +56,30 @@ export async function schedulePost(input: {
   story?: boolean;
   confirmSpacing?: boolean;
   postAnyway?: boolean;
-}): Promise<ScheduleResult> {
+};
+
+export async function schedulePost(input: ScheduleInput): Promise<ScheduleResult> {
   const user = await getCurrentUser();
+  if (!input.requestId) return createScheduled(input, user);
+  const id = postRequestId(user.workspaceId, "schedule:" + input.requestId);
+  const replay = async (): Promise<ScheduleResult | null> => {
+    const post = await prisma.scheduledPost.findFirst({
+      where: { id, workspaceId: user.workspaceId },
+      include: { stories: { select: { id: true }, take: 1 } },
+    });
+    if (!post) return null;
+    const storyId = post.stories[0]?.id ?? null;
+    return { ok: true, id, publishAt: post.publishAt.toISOString(), storyId,
+      storyError: !storyId && input.story !== false ? "Open Scheduled posts to add the Story." : null };
+  };
+  return postOnce<ScheduleResult>(replay, async () => {
+    const result = await createScheduled(input, user, id);
+    // Another submit can commit while this one is checking spacing or quota.
+    return result.ok ? result : (await replay()) ?? result;
+  });
+}
+
+async function createScheduled(input: ScheduleInput, user: Awaited<ReturnType<typeof getCurrentUser>>, id?: string): Promise<ScheduleResult> {
   const problem = await postingProblem(user.workspaceId);
   if (problem) return { ok: false, error: problem };
   const audio = input.audio == null ? null : parseInstagramAudioChoice(input.audio);
@@ -77,7 +103,9 @@ export async function schedulePost(input: {
   if (gate.blocked && !input.postAnyway) return { ok: false, error: gate.reason ?? "This export failed its checks.", blocked: gate.reasons };
   if (gate.blocked) console.warn(postAnywayLine({ jobId: job.id, userId: user.id, action: "schedule", reasons: gate.reasons }));
   const caption = job.reel?.caption ?? job.caption ?? "";
-  if (caption.length > INSTAGRAM.captionMaxChars) return { ok: false, error: `Captions can be ${INSTAGRAM.captionMaxChars} characters.` };
+  if (input.caption !== undefined && input.caption !== caption) return { ok: false, error: "The saved caption changed. Review it before scheduling." };
+  const captionProblem = publicationCaptionProblem(caption);
+  if (captionProblem) return { ok: false, error: captionProblem };
 
   const waiting = await prisma.scheduledPost.count({ where: { workspaceId: user.workspaceId, status: { in: ["SCHEDULED", "PUBLISHING"] } } });
   if (waiting >= MAX_WAITING) return { ok: false, error: `You have ${waiting} posts waiting. Cancel one, or wait for some to go out.` };
@@ -94,12 +122,13 @@ export async function schedulePost(input: {
     try {
       cut = await ensureStoryCut(user, job, account.username);
     } catch (error) {
-      storyError = `The story could not be made: ${error instanceof Error ? error.message : "unknown error"}. The reel is scheduled without one.`;
+      console.error("Scheduled story cut failed", error);
+      storyError = "The reel is scheduled. Open Scheduled posts to try adding its Story again.";
     }
   }
   const aiGenerated = input.aiGenerated === true;
   const { post, storyPost } = await prisma.$transaction(async (tx) => {
-    const post = await tx.scheduledPost.create({ data: reelPostData(user, job, { publishAt, audio, aiGenerated }) });
+    const post = await tx.scheduledPost.create({ data: { ...reelPostData(user, job, { publishAt, audio, aiGenerated }), id } });
     const storyPost = cut ? await tx.scheduledPost.create({ data: storyPostData(user, { renderJobId: cut.id, publishAt, afterPostId: post.id, aiGenerated }) }) : null;
     return { post, storyPost };
   });
@@ -107,12 +136,53 @@ export async function schedulePost(input: {
   return { ok: true, id: post.id, publishAt: publishAt.toISOString(), storyId: storyPost?.id ?? null, storyError };
 }
 
+const storyRemovalLate = "The Reel is already publishing or published, so its Story can no longer be removed.";
+
+async function cancelWaiting(workspaceId: string, id: string, removeStory = false) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await prisma.$transaction(async tx => {
+        const target = await tx.scheduledPost.findFirst({
+          where: { id, workspaceId, ...(removeStory ? { kind: "REEL" as const } : {}) },
+          select: { afterPostId: true },
+        });
+        if (!target) return "late";
+        const parentId = target.afterPostId ?? id;
+        const [parent] = await tx.$queryRaw<{ status: string }[]>`SELECT status FROM "ScheduledPost" WHERE id = ${parentId} AND "workspaceId" = ${workspaceId} FOR UPDATE`;
+        const childOnly = removeStory || !!target.afterPostId;
+        if (parent?.status !== "SCHEDULED") {
+          return childOnly && (parent?.status === "PUBLISHING" || parent?.status === "PUBLISHED") ? "parent-late" : "late";
+        }
+        const data = { status: "CANCELLED" as const, nextCheckAt: null };
+        if (!childOnly) {
+          await tx.scheduledPost.update({ where: { id: parentId }, data });
+        }
+        const children = { workspaceId, afterPostId: parentId, ...(target.afterPostId ? { id } : {}) };
+        const changed = await tx.scheduledPost.updateMany({ where: { ...children, status: "SCHEDULED" }, data });
+        if (childOnly && !changed.count) {
+          if (target.afterPostId || await tx.scheduledPost.count({ where: { ...children, status: { in: ["PUBLISHING", "PUBLISHED"] } } })) return "late";
+        }
+        return "1";
+      }, { isolationLevel: "Serializable" });
+    } catch (error) {
+      if (!error || typeof error !== "object" || !("code" in error) || error.code !== "P2034") throw error;
+      if (attempt >= 2) return "changed";
+    }
+  }
+}
+
 /** Cancels a post that is still waiting (and the story waiting to follow it). One already publishing cannot be stopped. */
 export async function cancelScheduled(formData: FormData): Promise<void> {
   const user = await getCurrentUser();
-  const cancelled = await cancelPost(prisma, { id: String(formData.get("id") ?? ""), workspaceId: user.workspaceId });
+  const cancelled = await cancelWaiting(user.workspaceId, String(formData.get("id") ?? ""));
   revalidatePath("/scheduled");
-  redirect(cancelled ? "/scheduled?cancelled=1" : "/scheduled?cancelled=late");
+  const previous = new URLSearchParams(String(formData.get("query") ?? ""));
+  const params = new URLSearchParams({ cancelled });
+  for (const key of ["status", "queue", "history"]) {
+    const value = previous.get(key);
+    if (value) params.set(key, value);
+  }
+  redirect(`/scheduled?${params}`);
 }
 
 export type StoryToggleResult = { ok: true; storyId: string | null } | { ok: false; error: string };
@@ -124,6 +194,13 @@ export type StoryToggleResult = { ok: true; storyId: string | null } | { ok: fal
  */
 export async function setScheduledStory(input: { id: string; story: boolean }): Promise<StoryToggleResult> {
   const user = await getCurrentUser();
+  if (!input.story) {
+    const result = await cancelWaiting(user.workspaceId, input.id, true);
+    if (result === "parent-late") return { ok: false, error: storyRemovalLate };
+    if (result !== "1") return { ok: false, error: "The Story could not be removed. Refresh the queue to see its status." };
+    revalidatePath("/scheduled");
+    return { ok: true, storyId: null };
+  }
   const post = await prisma.scheduledPost.findFirst({
     where: { id: String(input.id ?? ""), workspaceId: user.workspaceId, kind: "REEL" },
     include: { stories: { where: { status: { in: ["SCHEDULED", "PUBLISHING"] } }, select: { id: true, status: true } } },
@@ -131,25 +208,32 @@ export async function setScheduledStory(input: { id: string; story: boolean }): 
   if (!post) return { ok: false, error: "That post is gone." };
   if (post.status !== "SCHEDULED") return { ok: false, error: "That post has already started going out, so its story can no longer change." };
   const current = post.stories[0] ?? null;
-  if (!input.story) {
-    if (current) await cancelPost(prisma, { id: current.id, workspaceId: user.workspaceId });
-    revalidatePath("/scheduled");
-    return { ok: true, storyId: null };
-  }
   if (current) return { ok: true, storyId: current.id };
   const account = await prisma.socialAccount.findUnique({ where: { workspaceId_provider: { workspaceId: user.workspaceId, provider: "instagram" } }, select: { username: true } });
   const job = await postableJob(user.workspaceId, post.renderJobId);
   if (!account || !job) return { ok: false, error: "The export this post was made from is gone." };
   try {
     const cut = await ensureStoryCut(user, job, account.username);
-    const story = await prisma.scheduledPost.create({
-      data: storyPostData(user, { renderJobId: cut.id, publishAt: post.publishAt, afterPostId: post.id, aiGenerated: post.aiGenerated }),
-      select: { id: true },
-    });
+    const story = await prisma.$transaction(async tx => {
+      await tx.$queryRaw`SELECT id FROM "ScheduledPost" WHERE id = ${post.id} AND "workspaceId" = ${user.workspaceId} FOR UPDATE`;
+      const parent = await tx.scheduledPost.findFirst({
+        where: { id: post.id, workspaceId: user.workspaceId, status: "SCHEDULED" },
+        include: { stories: { where: { status: { in: ["SCHEDULED", "PUBLISHING", "PUBLISHED"] } }, take: 1 } },
+      });
+      if (!parent) return null;
+      if (parent.stories[0]) return parent.stories[0];
+      return tx.scheduledPost.create({ data: storyPostData(user, {
+        renderJobId: cut.id, publishAt: parent.publishAt, afterPostId: parent.id, aiGenerated: parent.aiGenerated,
+      }), select: { id: true } });
+    }, { isolationLevel: "Serializable" });
+    if (!story) return { ok: false, error: "The post is no longer waiting." };
     revalidatePath("/scheduled");
     return { ok: true, storyId: story.id };
   } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : "The story could not be made." };
+    if (typeof error === "object" && error && "code" in error && error.code === "P2034") {
+      return { ok: false, error: "The scheduled post changed. Refresh the queue and try again." };
+    }
+    return { ok: false, error: "The Story could not be added. Refresh the queue and try again." };
   }
 }
 
@@ -178,4 +262,29 @@ export async function scheduledSoundPreview(id: string): Promise<{ ok: true; url
   const key = post?.renderJob.output?.objectKey;
   if (!key) return { ok: false, error: "This post is no longer waiting, or its export is unavailable." };
   return { ok: true, url: await mediaUrl(key) };
+}
+
+export async function rescheduleScheduledPost(input: { id: string; local: string; timeZone: string; confirmSpacing?: boolean }): Promise<{ ok: true } | { ok: false; error: string; spacing?: boolean }> {
+  const { workspaceId } = await getCurrentUser();
+  const publishAt = zonedLocalToUtc(input.local, input.timeZone);
+  if (!publishAt) return { ok: false, error: "Pick a date and time." };
+  const problem = publishAtProblem(publishAt, new Date()) ?? await postingProblem(workspaceId);
+  if (problem) return { ok: false, error: problem };
+  const account = await prisma.socialAccount.findUnique({ where: { workspaceId_provider: { workspaceId, provider: "instagram" } } });
+  if (!account || (account.expiresAt && account.expiresAt < publishAt)) return { ok: false, error: "Reconnect Instagram before changing this time." };
+  if (!input.confirmSpacing) {
+    const warning = spacingWarning(publishAt, await neighbours(workspaceId, publishAt, [input.id]));
+    if (warning) return { ok: false, spacing: true, error: warning };
+  }
+  const changed = await prisma.$transaction(async tx => {
+    const parent = await tx.scheduledPost.updateMany({
+      where: { workspaceId, id: input.id, afterPostId: null, status: "SCHEDULED", stories: { none: { status: "PUBLISHING" } } },
+      data: { publishAt },
+    });
+    if (!parent.count) return false;
+    await tx.scheduledPost.updateMany({ where: { workspaceId, afterPostId: input.id, status: "SCHEDULED" }, data: { publishAt } });
+    return true;
+  }, { isolationLevel: "Serializable" });
+  revalidatePath("/scheduled");
+  return changed ? { ok: true } : { ok: false, error: "This post is no longer waiting. Refresh the queue to see its status." };
 }

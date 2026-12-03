@@ -1,7 +1,8 @@
 "use client";
 
-import { useState } from "react";
-import { instagramAudioLabel, STORY_LIMITS, type InstagramAudioChoice } from "@reelwalk/core";
+import { DeliveryLock, type SubmittedOptions } from "./use-delivery-intent";
+import { useCallback, useState } from "react";
+import { instagramAudioLabel, parseInstagramAudioChoice, STORY_LIMITS, type InstagramAudioChoice } from "@reelwalk/core";
 import { PlayWithSound } from "./export-sound";
 import { InstagramSoundPicker } from "./instagram-sound-picker";
 import { PostStoryNow, type StoryOptions } from "./post-story-now";
@@ -48,12 +49,22 @@ export function InstagramPublishing({
   const [audio, setAudio] = useState<InstagramAudioChoice | null>(scheduledSound === undefined ? reelSound : scheduledSound);
   const [aiGenerated, setAiGenerated] = useState(aiContent);
   const [withStory, setWithStory] = useState(true);
+  const [locks, setLocks] = useState<Record<string, boolean>>({});
+  const setLock = useCallback((kind: string, locked: boolean, saved?: SubmittedOptions) => {
+    if (saved) {
+      if (typeof saved.story === "boolean") setWithStory(saved.story);
+      if (typeof saved.aiGenerated === "boolean") setAiGenerated(saved.aiGenerated);
+      if ("audio" in saved) setAudio(parseInstagramAudioChoice(saved.audio));
+    }
+    setLocks(previous => Boolean(previous[kind]) === locked ? previous : { ...previous, [kind]: locked });
+  }, []);
+  const locked = Object.values(locks).some(Boolean);
   return (
-    <>
+    <DeliveryLock.Provider value={setLock}>
       {live ? (
         <label className="field" style={{ gridColumn: "1 / -1" }} data-testid="ai-label">
           <span>
-            <input type="checkbox" checked={aiGenerated} onChange={(event) => setAiGenerated(event.target.checked)} /> Label this post as AI-generated on Instagram
+            <input type="checkbox" disabled={locked} checked={aiGenerated} onChange={(event) => setAiGenerated(event.target.checked)} /> Label this post as AI-generated on Instagram
           </span>
           <span className="muted small">{aiContent ? "This reel uses AI-generated clips, so Instagram's AI info label is on. " : ""}Instagram shows a small “AI info” note on the post; your caption is unchanged.</span>
         </label>
@@ -61,7 +72,7 @@ export function InstagramPublishing({
       {live ? (
         <label className="field" style={{ gridColumn: "1 / -1" }} data-testid="story-option">
           <span>
-            <input type="checkbox" checked={withStory} onChange={(event) => setWithStory(event.target.checked)} /> Also post a Story
+            <input type="checkbox" disabled={locked} checked={withStory} onChange={(event) => setWithStory(event.target.checked)} /> Also post a Story
           </span>
           <span className="muted small">
             A cut of the opening (about {Math.round(story.hookMs / 1000)} s) with a “new reel · @{username}” plate, posted right after the reel. Stories through the API run up to{" "}
@@ -70,7 +81,7 @@ export function InstagramPublishing({
         </label>
       ) : null}
       {live ? (
-        <div className="export-sound" style={{ gridColumn: "1 / -1" }}>
+        <div inert={locked} className="export-sound" style={{ gridColumn: "1 / -1" }}>
           <InstagramSoundPicker value={audio} onChange={setAudio} />
           {scheduledSound !== undefined ? (
             <p className="muted small" data-testid="scheduled-sound-note">
@@ -92,6 +103,6 @@ export function InstagramPublishing({
       <PostToInstagram jobId={jobId} username={username} audio={audio} aiGenerated={aiGenerated} story={live && withStory} blocked={blocked} />
       {live ? <SchedulePost jobId={jobId} username={username} audio={audio} aiGenerated={aiGenerated} story={withStory} blocked={blocked} /> : null}
       {live ? <PostStoryNow jobId={jobId} username={username} aiGenerated={aiGenerated} options={story} /> : null}
-    </>
+    </DeliveryLock.Provider>
   );
 }

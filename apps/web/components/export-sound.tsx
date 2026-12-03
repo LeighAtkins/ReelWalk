@@ -41,12 +41,14 @@ export function PlayWithSound({ sound, label = "Play with sound", hint, testId =
   const stage = useContext(StageContext);
   const video = stage?.video ?? null;
   const audio = useRef<HTMLAudioElement>(null);
+  const generation = useRef(0);
   const urls = useRef(new Map<string, string>());
   const [state, setState] = useState<PlayState>("idle");
   const [error, setError] = useState<string | null>(null);
   const active = state === "playing" || state === "paused";
 
   const stop = useCallback(() => {
+    generation.current++;
     audio.current?.pause();
     if (video) {
       video.muted = true;
@@ -54,6 +56,22 @@ export function PlayWithSound({ sound, label = "Play with sound", hint, testId =
     }
     setState("idle");
   }, [video]);
+
+  const playbackFailed = useCallback(() => {
+    urls.current.delete(sound.audioId);
+    if (audio.current) delete audio.current.dataset.audioId;
+    video?.pause();
+    stop();
+    setError("Playback stopped. Tap the sound preview to try again.");
+  }, [sound.audioId, stop, video]);
+
+  useEffect(() => {
+    const release = (event: Event) => {
+      if ((event as CustomEvent).detail !== audio.current) stop();
+    };
+    window.addEventListener("reelwalk:audio-preview-start", release);
+    return () => window.removeEventListener("reelwalk:audio-preview-start", release);
+  }, [stop]);
 
   // A different sound starts over; nothing keeps playing once this is gone.
   useEffect(() => stop, [sound.audioId, stop]);
@@ -80,10 +98,14 @@ export function PlayWithSound({ sound, label = "Play with sound", hint, testId =
       }
       const target = soundSyncTarget(video.currentTime, element.currentTime, length);
       if (target !== null) element.currentTime = target;
-      if (!video.paused && element.paused) element.play().catch(() => undefined);
+      if (!video.paused && element.paused) {
+        const current = generation.current;
+        element.play().then(() => {
+          if (current === generation.current && !video.paused) setState("playing");
+        }).catch(() => { if (current === generation.current && !video.paused) playbackFailed(); });
+      }
     };
     const onPlay = () => {
-      setState("playing");
       sync();
     };
     const onPause = () => {
@@ -94,7 +116,7 @@ export function PlayWithSound({ sound, label = "Play with sound", hint, testId =
     const onEnded = () => {
       video.currentTime = 0;
       element.currentTime = 0;
-      video.play().catch(() => undefined);
+      video.play().catch(playbackFailed);
     };
     video.addEventListener("play", onPlay);
     video.addEventListener("pause", onPause);
@@ -108,11 +130,13 @@ export function PlayWithSound({ sound, label = "Play with sound", hint, testId =
       video.removeEventListener("ended", onEnded);
       clearInterval(timer);
     };
-  }, [active, video]);
+  }, [active, video, playbackFailed]);
 
   async function start() {
     const element = audio.current;
     if (!video || !element) return;
+    window.dispatchEvent(new CustomEvent("reelwalk:audio-preview-start", { detail: element }));
+    const current = ++generation.current;
     setError(null);
     let url = urls.current.get(sound.audioId);
     if (!url) {
@@ -121,8 +145,9 @@ export function PlayWithSound({ sound, label = "Play with sound", hint, testId =
         ok: false as const,
         error: "Could not reach ReelWalk. Try again.",
       }));
+      if (current !== generation.current) return;
       if (!result.ok) {
-        setError(result.error);
+        setError("The sound preview is unavailable. Try again or choose another sound.");
         setState("idle");
         return;
       }
@@ -140,18 +165,19 @@ export function PlayWithSound({ sound, label = "Play with sound", hint, testId =
     element.volume = sound.audioVolume / 100;
     video.currentTime = 0;
     element.currentTime = 0;
-    setState("playing");
+    setState("loading");
     try {
       await Promise.all([video.play(), element.play()]);
+      if (current === generation.current) setState("playing");
     } catch {
-      setError("The browser would not play it. Tap Play with sound again.");
+      if (current === generation.current) playbackFailed();
     }
   }
 
   function toggle() {
     if (state === "loading") return;
     if (state === "idle") void start();
-    else if (state === "paused") video?.play().catch(() => undefined);
+    else if (state === "paused") video?.play().catch(playbackFailed);
     else video?.pause();
   }
 
@@ -166,7 +192,7 @@ export function PlayWithSound({ sound, label = "Play with sound", hint, testId =
           Stop
         </button>
       ) : null}
-      <audio ref={audio} preload="auto" hidden data-testid={`${testId}-audio`} />
+      <audio onError={playbackFailed} ref={audio} preload="auto" hidden data-testid={`${testId}-audio`} />
       {error ? (
         <p className="error small" role="alert" style={{ gridColumn: "1 / -1" }}>
           {error}

@@ -85,6 +85,12 @@ export function Filmstrip({
   onPresenter,
   presenterReady,
 }: FilmstripProps) {
+  const cancelDrag = useRef<(() => void) | null>(null);
+  useEffect(() => {
+    const cancel = () => cancelDrag.current?.();
+    window.addEventListener("blur", cancel);
+    return () => { window.removeEventListener("blur", cancel); cancel(); };
+  }, []);
   const scroller = useRef<HTMLDivElement>(null);
   const [pad, setPad] = useState(180);
   const programmatic = useRef<number | null>(null);
@@ -146,7 +152,10 @@ export function Filmstrip({
     let pinch: { distance: number; pps: number } | null = null;
     const spread = (touches: TouchList) => Math.hypot(touches[0].clientX - touches[1].clientX, touches[0].clientY - touches[1].clientY);
     const onTouchStart = (event: TouchEvent) => {
-      if (event.touches.length === 2) pinch = { distance: spread(event.touches), pps: ppsRef.current };
+      if (event.touches.length === 2) {
+        cancelDrag.current?.();
+        pinch = { distance: spread(event.touches), pps: ppsRef.current };
+      }
     };
     const onTouchMove = (event: TouchEvent) => {
       if (!pinch || event.touches.length !== 2) return;
@@ -196,10 +205,12 @@ export function Filmstrip({
     event: React.PointerEvent<HTMLElement>,
     id: string,
     onMove: (deltaMs: number) => void,
-    { follow = true, onStart, onEnd }: { follow?: boolean; onStart?: () => void; onEnd?: (moved: boolean) => void } = {},
+    { follow = true, onStart, onEnd, onCancel }: { onCancel?: () => void; follow?: boolean; onStart?: () => void; onEnd?: (moved: boolean) => void } = {},
   ) {
     const element = scroller.current;
-    if (!element || event.button !== 0) return;
+    if (!element || event.button !== 0 || !event.isPrimary || cancelDrag.current) return;
+    const { pointerId, currentTarget } = event;
+    currentTarget.setPointerCapture(pointerId);
     event.stopPropagation();
     const startX = event.clientX;
     const startLeft = element.scrollLeft;
@@ -226,6 +237,7 @@ export function Filmstrip({
       frame = requestAnimationFrame(edgeScroll);
     };
     const move = (e: PointerEvent) => {
+      if (e.pointerId !== pointerId) return;
       pointerX = e.clientX;
       if (!moved && Math.abs(pointerX - startX) < 4) return;
       if (!moved) {
@@ -236,22 +248,28 @@ export function Filmstrip({
       }
       update();
     };
-    const end = () => {
+    const finish = (commit: boolean) => {
+      cancelDrag.current = null;
+      if (currentTarget.hasPointerCapture(pointerId)) currentTarget.releasePointerCapture(pointerId);
       window.removeEventListener("pointermove", move);
       window.removeEventListener("pointerup", end);
-      window.removeEventListener("pointercancel", end);
+      window.removeEventListener("pointercancel", cancel);
       cancelAnimationFrame(frame);
       setDragging(null);
-      onEnd?.(moved);
+      if (!commit && moved) onCancel?.();
+      onEnd?.(commit && moved);
       if (moved) {
         // The click that follows the release must not toggle the selection.
         suppressClick.current = true;
         setTimeout(() => (suppressClick.current = false), 0);
       }
     };
+    const end = (e: PointerEvent) => { if (e.pointerId === pointerId) finish(true); };
+    const cancel = (e: PointerEvent) => { if (e.pointerId === pointerId) finish(false); };
+    cancelDrag.current = () => finish(false);
     window.addEventListener("pointermove", move);
     window.addEventListener("pointerup", end);
-    window.addEventListener("pointercancel", end);
+    window.addEventListener("pointercancel", cancel);
   }
 
   function grabText(event: React.PointerEvent<HTMLElement>, text: TextOverlay, edge: DragEdge) {
@@ -265,6 +283,7 @@ export function Filmstrip({
     };
     const gesture = `drag:${text.id}:${Date.now()}`;
     startDrag(event, text.id, (delta) => onTextTiming(text.id, retimeText(text, edge, delta, options), gesture), {
+      onCancel: () => onTextTiming(text.id, { startMs: text.startMs, endMs: text.endMs }, gesture),
       onStart: selected ? undefined : () => onGrab({ kind: "text", id: text.id }),
     });
   }
@@ -296,7 +315,7 @@ export function Filmstrip({
           element.scrollLeft = startLeft - px(shrunk);
         }
       },
-      { follow: edge === "end" },
+      { follow: edge === "end", onCancel: () => { onClipTrim(clip.id, { sourceStartMs: clip.sourceStartMs, sourceEndMs: clip.sourceEndMs }, gesture); element.scrollLeft = startLeft; } },
     );
   }
 
@@ -353,24 +372,31 @@ export function Filmstrip({
         // Phones scroll the strip by touch. On a desktop the mouse wheel moves
         // it sideways (WheelScroll) and holding the button drags it, like a map.
         onPointerDown={(event) => {
-          if (event.pointerType !== "mouse" || event.button !== 0) return;
+          if (event.pointerType !== "mouse" || event.button !== 0 || cancelDrag.current) return;
           const el = event.currentTarget;
+          const { pointerId } = event;
           const startX = event.clientX;
           const startLeft = el.scrollLeft;
           let moved = false;
           const move = (e: PointerEvent) => {
+            if (e.pointerId !== pointerId) return;
             const dx = e.clientX - startX;
             if (Math.abs(dx) > 4) moved = true;
             if (moved) el.scrollLeft = startLeft - dx;
           };
-          const up = () => {
+          const up = (e?: PointerEvent) => {
+            if (e && e.pointerId !== pointerId) return;
+            cancelDrag.current = null;
+            window.removeEventListener("pointercancel", up);
             window.removeEventListener("pointermove", move);
             window.removeEventListener("pointerup", up);
             if (moved) el.dataset.dragged = "1";
             setTimeout(() => delete el.dataset.dragged, 0);
           };
+          cancelDrag.current = up;
           window.addEventListener("pointermove", move);
           window.addEventListener("pointerup", up);
+          window.addEventListener("pointercancel", up);
         }}
         onClickCapture={(event) => {
           // A drag that ends on a clip must not count as a tap on it.
@@ -398,7 +424,7 @@ export function Filmstrip({
             ))}
           </div>
 
-          <div className="lane lane-clips" role="list" aria-label="Clips">
+          <div className="lane lane-clips" role="group" aria-label="Clips">
             {timeline.clips.map((clip, index) => {
               const asset = library[clip.assetId];
               const duration = clipDurationMs(clip);
@@ -407,7 +433,6 @@ export function Filmstrip({
                 <button
                   key={clip.id}
                   type="button"
-                  role="listitem"
                   className="clip-block"
                   aria-pressed={selected}
                   title={asset?.isAiGenerated ? `AI-generated video · ${seconds1(duration)} on reel · ${asset.durationMs ? seconds1(asset.durationMs) + " source" : "source length unknown"}` : asset?.fileName}
@@ -475,14 +500,13 @@ export function Filmstrip({
             </button>
           </div>
 
-          <div className="lane" role="list" aria-label="Text overlays" style={{ height: textLaneRows * LANE_ROW }}>
+          <div className="lane" role="group" aria-label="Text overlays" style={{ height: textLaneRows * LANE_ROW }}>
             {timeline.texts.map((text, index) => {
               const selected = selectedId === text.id;
               return (
                 <button
                   key={text.id}
                   type="button"
-                  role="listitem"
                   className="bar bar-text"
                   aria-pressed={selected}
                   aria-label={`Text "${text.text}", ${formatDuration(text.startMs, true)} to ${formatDuration(text.endMs, true)}`}

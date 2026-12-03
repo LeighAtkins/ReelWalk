@@ -1,7 +1,9 @@
+import { requireCurrentStudio } from "@/lib/submitted-studio";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { LocalTime } from "@/components/local-time";
-import { prisma } from "@reelwalk/db";
+import { soleMemberStudios } from "@/lib/sole-member-studios";
+import { DEFAULT_USER_EMAIL, prisma } from "@reelwalk/db";
 import { changePassword, deleteAccount, signOut, updateProfile } from "@/app/auth-actions";
 import { buyAiCredits, openBillingPortal, startCheckout } from "@/app/billing-actions";
 import { getAiBalance } from "@/lib/ai-video";
@@ -30,17 +32,29 @@ import { getCurrentUser, mediaScope } from "@/lib/workspace";
 export const dynamic = "force-dynamic";
 export const metadata: Metadata = { title: "Account · ReelWalk" };
 
+function forCurrentStudio(action: (data: FormData) => Promise<void>) {
+  return async function submit(data: FormData) {
+    "use server";
+    const user = await getCurrentUser();
+    requireCurrentStudio(data, user.workspaceId);
+    await action(data);
+  };
+}
+
 export default async function AccountPage({
   searchParams,
 }: {
-  searchParams: Promise<{ workspace?: string; saved?: string; error?: string; instagram?: string; billing?: string; session?: string; feedback?: string; message?: string; replies?: string }>;
+  searchParams: Promise<{ workspace?: string; studio?: string; saved?: string; error?: string; instagram?: string; billing?: string; session?: string; feedback?: string; message?: string; replies?: string }>;
 }) {
-  const { workspace: workspaceNote, saved, error, instagram: igStatus, billing, session: checkoutSession, feedback, message, replies: repliesStatus } = await searchParams;
+  const { workspace: workspaceNote, studio: blockedStudio, saved, error, instagram: igStatus, billing, session: checkoutSession, feedback, message, replies: repliesStatus } = await searchParams;
   const user = await getCurrentUser();
   // Back from Checkout: confirm the plan or credits with Stripe before reading them, rather than waiting for the webhook (ADR 0088).
   const checkoutConfirmed = billing === "welcome" || billing === "credits" ? await confirmCheckoutReturn(user.workspaceId, checkoutSession, billing) : false;
   const aiBalance = await getAiBalance(user.workspaceId);
   const workspaces = await listWorkspaces(user, user.workspaceId);
+  const deletedStudios = await soleMemberStudios(user.id, workspaces.map((studio) => studio.id));
+  const sharedStudios = workspaces.filter((studio) => !deletedStudios.some(({ id }) => studio.id === id));
+  const demo = user.email === DEFAULT_USER_EMAIL;
   const aiOff = user.workspace.aiGeneration === "off";
   const owner = canManage(user.role);
   const [reels, exports, own, shared, sessions, instagram, current, usedThisMonth, usedBytes, aiUsage, triggers, recentReplies, connectedApps] = await Promise.all([
@@ -73,11 +87,17 @@ export default async function AccountPage({
 
   return (
     <>
-      <main className="shell readable">
-        <h1 style={{ marginBottom: 4 }}>{user.workspace.name}</h1>
+      <main id="main-content" tabIndex={-1} className="shell readable">
+        <h1 style={{ marginBottom: 4 }}>Account</h1>
+        <h2 className="account-workspace-name">{user.workspace.name}</h2>
         <p className="muted small" style={{ marginBottom: 20 }}>
           Studio since <LocalTime date={user.workspace.createdAt} />
         </p>
+
+        <nav className="account-jumps" aria-label="Account sections">
+          <a href="#profile">Profile &amp; security</a><a href="#plan">Billing</a><a href="#workspaces">Workspace</a>
+          <a href="#instagram">Connections</a><a href="#feedback">Feedback</a>
+        </nav>
 
         <ul className="stat-row">
           <li>
@@ -161,15 +181,17 @@ export default async function AccountPage({
               Billing is not available right now. Try again in a minute.
             </p>
           ) : null}
-          {billingOn && next ? (
+          {!owner || billing === "owner" ? <p className="muted small">Ask your studio owner to change the plan.</p> : null}
+          {demo ? <Link className="btn btn-block" href="/signup">Create your own studio</Link> : owner && billingOn && next ? (
             <form action={startCheckout}>
+              <input type="hidden" name="workspaceId" value={user.workspaceId} />
               <input type="hidden" name="plan" value={next.id} />
               <p className="muted small">
                 {next.name}: {next.exportsPerMonth} exports a month at 1080×1920 with no mark, {next.storageGb} GB of uploads, one-tap posting to
                 Instagram{next.seats > 1 ? `, ${next.seats} people` : ""}. {formatCharge(planPrice(next, "month", currency), currency)}/month, cancel any time.
               </p>
               <SubmitButton className="btn btn-block" pendingLabel="Opening checkout…" testId="upgrade">
-                Upgrade to {next.name}
+                Upgrade {user.workspace.name} to {next.name}
               </SubmitButton>
             </form>
           ) : null}
@@ -179,8 +201,9 @@ export default async function AccountPage({
             </Link>
           </p>
           <p className="muted small" style={{ marginBottom: 0 }}>{priceSmallPrint(currency)}</p>
-          {billingOn && current.stripeCustomerId ? (
+          {!demo && owner && billingOn && current.stripeCustomerId ? (
             <form action={openBillingPortal}>
+              <input type="hidden" name="workspaceId" value={user.workspaceId} />
               <SubmitButton className="btn btn-quiet btn-block" pendingLabel="Opening…" testId="billing-portal">
                 Manage billing
               </SubmitButton>
@@ -191,7 +214,8 @@ export default async function AccountPage({
         <section className="card" id="workspaces" data-testid="workspaces-card">
           <h2>Workspaces</h2>
           <p className="muted small">One sign-in, several workspaces. Each has its own reels, media library, Instagram account, scheduled posts, AI credits and plan.</p>
-          {workspaceNote ? <p className="toast" role="status">{workspaceNote === "denied" ? "That workspace is not one of yours." : workspaceNote === "owner" ? "Only an owner can change that." : workspaceNote}</p> : null}
+          {workspaceNote ? <p className="toast" role="status">{workspaceNote === "changed" ? "Your active studio changed in another tab. Refresh the page before trying again." : workspaceNote === "denied" ? "That workspace is not one of yours." : workspaceNote === "owner" ? "Only an owner can change that." : workspaceNote}</p> : null}
+          {!owner ? <p className="muted small">AI generation is {aiOff ? "off" : "on"}. Only the studio owner can change this setting.</p> : null}
           {saved === "ai" ? <p className="toast" role="status">Saved.</p> : null}
           <ul className="ws-list">
             {workspaces.map((workspace) => (
@@ -208,7 +232,8 @@ export default async function AccountPage({
             ))}
           </ul>
           {owner ? (
-            <form action={setWorkspaceAi}>
+            <form action={forCurrentStudio(setWorkspaceAi)}>
+              <input type="hidden" name="workspaceId" value={user.workspaceId} />
               <input type="hidden" name="ai" value={aiOff ? "on" : "off"} />
               <p className="muted small">AI generation in {user.workspace.name} is <strong>{aiOff ? "off" : "on"}</strong>.{aiOff ? " Nothing here can start an AI video or ask a model, and no credits are spent." : ""}</p>
               <SubmitButton className="btn btn-quiet btn-block" pendingLabel="Saving…" testId="workspace-ai-toggle">
@@ -229,22 +254,24 @@ export default async function AccountPage({
           ) : null}
         </section>
 
-        <section className="card">
+        <section className="card" id="credits">
           <h2>AI video</h2>
-          {aiOff ? <p className="muted small" data-testid="ai-off-note">AI generation is turned off for this workspace, so AI video, presenters and the AI editing helpers are unavailable here and no credits are spent. Turn it on under Workspaces above.</p> : null}
+          {aiOff ? <p className="muted small" data-testid="ai-off-note">AI generation is turned off for this workspace, so AI video, presenters and the AI editing helpers are unavailable here and no credits are spent. {owner ? "Turn it on under Workspaces above." : "Only the studio owner can turn it on."}</p> : null}
           <p><strong>{aiBalance.remaining}</strong> {aiBalance.remaining === 1 ? "credit" : "credits"} available</p>
           <p className="muted small">{aiBalance.monthly} monthly · {aiBalance.trial} trial · {aiBalance.topUp} purchased</p>
           {aiBalance.resetsAt ? <p className="muted small">Monthly allowance resets <LocalTime date={new Date(aiBalance.resetsAt)} />.</p> : null}
           <p className="muted small">One credit creates a 4-second clip; an 8-second clip uses 2. Agent includes 20 a month; Studio includes 60. Monthly credits reset without rollover, including on yearly plans. Purchased credits do not expire.</p>
           {billing === "credits" ? <p className="toast" role="status">{checkoutConfirmed ? "Thank you. Your credits are added." : "Thank you. Your credits appear once payment is confirmed."}</p> : null}
           {aiOff ? null : <Link className="btn btn-block" href="/ai-video">Generate AI video</Link>}
-          {billingOn && aiTopUpPrice(currency) && !aiOff && owner ? <form action={buyAiCredits} style={{ marginTop: 12 }}>
-            <SubmitButton className="btn btn-quiet btn-block" pendingLabel="Opening checkout…">{topUp.credits} extra AI credits · {formatCharge(topUp.priceCents / 100, currency)}</SubmitButton>
+          {demo ? <Link className="btn btn-quiet btn-block" href="/signup">Create your own studio</Link> : billingOn && aiTopUpPrice(currency) && !aiOff && owner ? <form action={buyAiCredits} style={{ marginTop: 12 }}>
+              <input type="hidden" name="workspaceId" value={user.workspaceId} />
+            <SubmitButton className="btn btn-quiet btn-block" pendingLabel="Opening checkout…">{topUp.credits} extra AI credits for {user.workspace.name} · {formatCharge(topUp.priceCents / 100, currency)}</SubmitButton>
           </form> : null}
         </section>
 
         <section className="card" id="instagram">
           <h2>Instagram</h2>
+          {!owner || igStatus === "owner" ? <p className="muted small">Only the studio owner can connect or disconnect Instagram.</p> : null}
           {instagram ? (
             <>
               <p>
@@ -254,18 +281,19 @@ export default async function AccountPage({
               <Link className="btn btn-block" href="/scheduled" prefetch={false} data-testid="scheduled-link">
                 Scheduled posts
               </Link>
-              <form action={disconnectInstagram}>
+              {owner ? <form action={forCurrentStudio(disconnectInstagram)}>
+                <input type="hidden" name="workspaceId" value={user.workspaceId} />
                 <button className="btn btn-quiet" type="submit">
                   Disconnect
                 </button>
-              </form>
+              </form> : null}
             </>
-          ) : isInstagramConfigured() && plan.instagram ? (
+          ) : !owner ? null : isInstagramConfigured() && plan.instagram ? (
             <>
               <p className="muted">
                 Connect an Instagram professional account (linked to a Facebook Page) to post exports as Reels with one tap.
               </p>
-              <a className="btn btn-block" href="/api/instagram/connect">
+              <a className="btn btn-block" href={`/api/instagram/connect?workspaceId=${encodeURIComponent(user.workspaceId)}`}>
                 Connect Instagram
               </a>
             </>
@@ -318,13 +346,15 @@ export default async function AccountPage({
                         <p className="small">{t.message}</p>
                         {t.publicReply ? <p className="muted small">Public reply: {t.publicReply}</p> : null}
                         <div className="field-row">
-                          <form action={toggleCommentTrigger}>
+                          <form action={forCurrentStudio(toggleCommentTrigger)}>
+                            <input type="hidden" name="workspaceId" value={user.workspaceId} />
                             <input type="hidden" name="id" value={t.id} />
                             <button className="btn btn-quiet" type="submit">
                               {t.enabled ? "Pause" : "Resume"}
                             </button>
                           </form>
-                          <form action={deleteCommentTrigger}>
+                          <form action={forCurrentStudio(deleteCommentTrigger)}>
+                            <input type="hidden" name="workspaceId" value={user.workspaceId} />
                             <input type="hidden" name="id" value={t.id} />
                             <button className="btn btn-quiet" type="submit">
                               Delete
@@ -335,7 +365,8 @@ export default async function AccountPage({
                     ))}
                   </ul>
                 ) : null}
-                <form action={saveCommentTrigger}>
+                <form action={forCurrentStudio(saveCommentTrigger)}>
+                  <input type="hidden" name="workspaceId" value={user.workspaceId} />
                   <label className="field">
                     Keyword
                     <input className="text-input" name="keyword" required maxLength={30} placeholder="GUIDE" autoCapitalize="characters" data-testid="trigger-keyword" />
@@ -372,20 +403,23 @@ export default async function AccountPage({
                     </ul>
                   </>
                 ) : null}
-                <a className="btn btn-quiet" href="/api/instagram/messaging/connect" data-testid="replies-reconnect">
-                  Reconnect Instagram
-                </a>
-                <form action={disconnectCommentReplies}>
-                  <button className="btn btn-quiet" type="submit">
-                    Turn off comment replies
-                  </button>
-                </form>
+                {owner ? <>
+                  <a className="btn btn-quiet" href="/api/instagram/messaging/connect" data-testid="replies-reconnect">
+                    Reconnect Instagram
+                  </a>
+                  <form action={forCurrentStudio(disconnectCommentReplies)}>
+                    <input type="hidden" name="workspaceId" value={user.workspaceId} />
+                    <button className="btn btn-quiet" type="submit">
+                      Turn off comment replies
+                    </button>
+                  </form>
+                </> : null}
               </>
-            ) : (
+            ) : owner ? (
               <a className="btn btn-block" href="/api/instagram/messaging/connect" data-testid="replies-connect">
                 Allow comment replies
               </a>
-            )}
+            ) : null}
             {repliesStatus === "connected" ? <p className="toast" role="status">Comment replies are on.</p> : null}
             {repliesStatus === "saved" ? <p className="toast" role="status">Keyword saved.</p> : null}
             {repliesStatus === "invalid" ? (
@@ -437,7 +471,8 @@ export default async function AccountPage({
           {saved === "app" ? <p className="toast" role="status">Disconnected. That app can no longer use your account.</p> : null}
         </section>
 
-        <form action={updateProfile} className="card">
+        <form action={updateProfile} id="profile" className="card">
+              <input type="hidden" name="workspaceId" value={user.workspaceId} />
           <h2>Profile</h2>
           <label className="field">
             Your name
@@ -445,14 +480,17 @@ export default async function AccountPage({
           </label>
           <label className="field">
             Studio name
-            <input className="text-input" name="studio" defaultValue={user.workspace.name} required maxLength={80} />
+            <input className="text-input" name="studio" readOnly={!owner} defaultValue={user.workspace.name} required maxLength={80} />
           </label>
+          {!owner ? <p className="muted small">Only the studio owner can rename it.</p> : null}
+          {saved === "unchanged" ? <p role="status">No changes to save.</p> : null}
+          {error === "1" || error === "owner" ? <p className="error small" role="alert">Check your name and studio details.</p> : null}
           <p className="muted small">Signed in as {user.email}</p>
           {saved === "1" ? <p className="toast" role="status">Saved.</p> : null}
           <SubmitButton pendingLabel="Saving…">Save</SubmitButton>
         </form>
 
-        <form action={changePassword} className="card">
+        <form action={changePassword} id="password" className="card">
           <h2>Password</h2>
           <label className="field">
             Current password
@@ -462,6 +500,7 @@ export default async function AccountPage({
             New password
             <input className="text-input" name="password" type="password" autoComplete="new-password" minLength={8} required />
           </label>
+          {error === "password" ? <p className="error small" role="alert">Enter your current password and a new password of 8 to 200 characters.</p> : null}
           {error === "current" ? (
             <p className="error small" role="alert">
               The current password is wrong.
@@ -490,8 +529,9 @@ export default async function AccountPage({
         <form action={deleteAccount} className="card card-danger" id="delete">
           <h2>Delete account</h2>
           <p className="muted small">
-            Deletes your sign-in and {workspaces.length > 1 ? `all ${workspaces.length} of your workspaces (${workspaces.map((workspace) => workspace.name).join(", ")}), except any that someone else also uses` : user.workspace.name} for good: every reel, upload and export, and any connected Instagram account.
-            It cannot be undone.
+            Your sign-in will be permanently deleted.
+            {deletedStudios.length > 0 && <> Also permanently deleted: {deletedStudios.map(({ name }) => name).join(", ")} and all their reels, uploads and exports.</>}
+            {sharedStudios.length > 0 && <> You will leave {sharedStudios.map(({ name }) => name).join(", ")}. Other members keep these studios and their content.</>}
           </p>
           <label className="field">
             Password
@@ -499,8 +539,12 @@ export default async function AccountPage({
           </label>
           <label className="check">
             <input type="checkbox" name="confirm" value="yes" required />
-            <span>I understand everything in this studio is deleted.</span>
+            <span>I understand that my account and studios where I am the only member will be permanently deleted.</span>
           </label>
+          {error === "delete-membership" ? <p className="error small" role="alert">Studio membership changed during deletion. Review the updated list before trying again.</p> : null}
+          {error === "delete-last-owner" ? <p className="error small" role="alert">Promote another member of {blockedStudio || "your shared studio"} to Owner before deleting your account.</p> : null}
+          {error === "delete-billing" ? <p className="error small" role="alert">Billing could not be cancelled for every studio. Nothing was deleted. Retry, or use Manage billing to cancel the subscription first.</p> : null}
+          {error === "delete-throttled" ? <p className="error small" role="alert">Too many attempts. Wait fifteen minutes before trying deletion again.</p> : null}
           {error === "delete-password" ? (
             <p className="error small" role="alert">
               That password is wrong, so nothing was deleted.

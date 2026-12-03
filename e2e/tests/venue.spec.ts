@@ -6,7 +6,11 @@ const fixture = (name: string) => path.join(path.dirname(fileURLToPath(import.me
 
 test("a restaurant reel is built from the menu, a vibe and three shots", async ({ page }) => {
   await page.goto("/");
-  await page.getByTestId("new-venue-reel").click();
+  const venueLink = page.getByTestId("new-venue-reel");
+  if (!(await venueLink.isVisible())) {
+    await page.getByText("More ways to create").click();
+  }
+  await venueLink.click();
   await expect(page).toHaveURL(/\/new\/venue$/);
 
   await page.getByTestId("venue-name").fill("Café Lumen");

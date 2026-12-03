@@ -51,7 +51,7 @@ test("a forgotten password is reset from an emailed link, which then stops worki
   await expect(page.getByText(`For ${email}`)).toBeVisible();
   await page.getByLabel(/^New password/).fill("second-password-2");
   await page.getByRole("button", { name: "Save and sign in" }).click();
-  await expect(page).toHaveURL(/\/account\?saved=password$/);
+  await expect(page).toHaveURL(/\/account\?saved=password#password$/);
   await expect(page.getByText("Password changed.")).toBeVisible();
 
   // The link was spent.

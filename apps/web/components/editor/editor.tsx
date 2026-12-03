@@ -532,6 +532,7 @@ export function Editor({ reel, timeline: initialTimeline, library: initialLibrar
     const message = error instanceof Error ? error.message : "Upload failed.";
     failures.current = [...failures.current, { file, kind, message }];
     setFailedUploads(failures.current);
+    setToast(`${file.name}: ${message}`);
   }, []);
   useEffect(() => {
     try {

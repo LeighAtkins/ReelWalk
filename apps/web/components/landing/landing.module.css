@@ -79,8 +79,10 @@
 .topNav a,
 .footer nav a {
   display: inline-flex;
+  min-width: 44px;
   min-height: 44px;
   align-items: center;
+  justify-content: center;
 }
 
 @media (max-width: 480px) {
@@ -368,7 +370,17 @@
   background: var(--rule);
 }
 
-.factList a {
+.contactLinks {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 16px;
+}
+
+.contactLinks a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 44px;
+  min-width: 44px;
   color: var(--paper);
   text-decoration-color: var(--rule);
   text-underline-offset: 3px;

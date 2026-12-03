@@ -4,6 +4,19 @@ test.describe("signed out", () => {
   // An Australian phone: the page prices in A$ (ADR 0085), placed by the time zone before paint.
   test.use({ storageState: { cookies: [], origins: [] }, timezoneId: "Australia/Sydney", locale: "en-AU" });
 
+  test("an unknown reel link returns HTTP 404 and lets guests skip to the explanation", async ({ page }) => {
+    const response = await page.goto("/r/nonexistent-verification-token");
+    expect(response?.status()).toBe(404);
+    const main = page.locator("main#main-content");
+    await expect(main.getByRole("heading")).toHaveText("This reel link is no longer available.");
+    await expect(main.getByText("Ask the sender for a new link.")).toBeVisible();
+    await expect(page.getByRole("link", { name: "Go to your reels" })).toHaveCount(0);
+    await page.keyboard.press("Tab");
+    await expect(page.getByRole("link", { name: "Skip to main content" })).toBeFocused();
+    await page.keyboard.press("Enter");
+    await expect(main).toBeFocused();
+  });
+
   test("/ is the landing page, with the plans and the billing switch", async ({ page }) => {
     await page.goto("/");
     await expect(page).toHaveURL(/\/$/);

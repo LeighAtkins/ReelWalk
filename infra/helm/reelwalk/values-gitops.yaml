@@ -3,8 +3,8 @@
 web:
   image:
     repository: ghcr.io/leighatkins/reelwalk-web
-    tag: "b56f99f8209d126a166f426b96995e1fa9f03ee1"
+    tag: "0c8399f73f7448e35501ab98be612c2a48459afe"
 worker:
   image:
     repository: ghcr.io/leighatkins/reelwalk-worker
-    tag: "b56f99f8209d126a166f426b96995e1fa9f03ee1"
+    tag: "0c8399f73f7448e35501ab98be612c2a48459afe"

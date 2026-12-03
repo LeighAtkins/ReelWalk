@@ -2,6 +2,7 @@
 
 import { useEffect, useState } from "react";
 import { continueInstagramPost, startInstagramStory, type PostStep } from "@/app/instagram-actions";
+import { useDeliveryIntent } from "./use-delivery-intent";
 import { InstagramIcon } from "./icons";
 
 /** What the export screen knows about posting this export as a Story (ADR 0065). */
@@ -27,16 +28,25 @@ type Step = PostStep | { state: "idle" } | { state: "choosing" } | { state: "sta
 export function PostStoryNow({ jobId, username, aiGenerated, options }: { jobId: string; username: string; aiGenerated: boolean; options: StoryOptions }) {
   const [step, setStep] = useState<Step>({ state: "idle" });
 
+  const request = useDeliveryIntent(jobId, "story", startInstagramStory,
+    () => setStep({ state: "starting" }), setStep,
+    () => setStep({ state: "failed", error: "Could not confirm the Story. Retry to check the same request." }), setStep);
+  const { reconcile } = request;
   useEffect(() => {
     if (step.state !== "processing") return;
-    const { postId } = step;
-    const poll = setTimeout(async () => setStep(await continueInstagramPost({ postId }).catch((): PostStep => ({ state: "processing", postId }))), 5000);
-    return () => clearTimeout(poll);
-  }, [step]);
+    let active = true;
+    const poll = setTimeout(async () => {
+      const next = await continueInstagramPost({ postId: step.postId }).catch(() => step);
+      if (active) {
+        reconcile(next);
+        setStep({ ...next });
+      }
+    }, 5000);
+    return () => { active = false; clearTimeout(poll); };
+  }, [step, reconcile]);
 
-  async function post(source: "cut" | "full") {
-    setStep({ state: "starting" });
-    setStep(await startInstagramStory({ jobId, source, aiGenerated }).catch((): PostStep => ({ state: "failed", error: "Could not reach ReelWalk. Try again." })));
+  function post(source: "cut" | "full") {
+    return request.run(async () => ({ jobId, source, aiGenerated }));
   }
 
   if (step.state === "published") {
@@ -79,12 +89,12 @@ export function PostStoryNow({ jobId, username, aiGenerated, options }: { jobId:
       <button
         className="btn btn-quiet"
         type="button"
-        onClick={() => setStep({ state: "choosing" })}
+        onClick={() => request.unresolved ? void request.run() : setStep({ state: "choosing" })}
         disabled={step.state === "starting" || step.state === "processing"}
-        data-testid="post-story-now"
+        id="story" data-testid="post-story-now"
       >
         <InstagramIcon size={18} />
-        {step.state === "starting" ? "Sending…" : step.state === "processing" ? "Posting the story…" : "Post a Story now"}
+        {step.state === "starting" ? "Sending…" : step.state === "processing" ? "Posting the story…" : request.unresolved ? "Retry Story request" : "Post a Story now"}
       </button>
       {step.state === "processing" ? (
         <p className="muted small" style={{ gridColumn: "1 / -1", margin: 0 }} data-testid="instagram-story-processing">

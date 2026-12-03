@@ -22,6 +22,6 @@ export default async function AiVideoPage() {
   return <><main className="shell">
     <p className="small muted"><Link href="/account">Back to Account</Link></p>
     <h1>AI video</h1>
-    <AiVideoPanel photos={await toLibraryAssets(photos)} />
+    <AiVideoPanel key={JSON.stringify([user.workspaceId, user.id])} workspaceId={user.workspaceId} userId={user.id} photos={await toLibraryAssets(photos)} />
   </main><TabBar /></>;
 }

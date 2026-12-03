@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useMemo } from "react";
 import type { AudioTrace, InstagramAudioChoice } from "@reelwalk/core";
 import { PlayWithSound } from "./export-sound";
 
@@ -19,41 +19,13 @@ const LUFS_FLOOR = -60;
 const HEIGHT = 72;
 const WIDTH = 1000;
 
-export function MixPreview({ reelId, sound, initial = null }: { reelId: string; sound: InstagramAudioChoice | null; /** The trace the page already read; without one it is fetched here. */ initial?: Trace | null }) {
-  const [trace, setTrace] = useState<Trace | null>(initial);
-  const [error, setError] = useState<string | null>(null);
-
-  useEffect(() => {
-    if (initial) return;
-    let cancelled = false;
-    void (async () => {
-      try {
-        const response = await fetch(`/api/reels/${encodeURIComponent(reelId)}/audio-trace`);
-        const body = (await response.json()) as ({ ok: true } & Trace) | { ok: false; message: string };
-        if (cancelled) return;
-        if (!body.ok) setError(body.message);
-        else setTrace(body);
-      } catch {
-        if (!cancelled) setError("Could not read the mix.");
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [reelId, initial]);
-
+export function MixPreview({ jobId, sound, initial }: { jobId: string; sound: InstagramAudioChoice | null; initial: Trace }) {
+  const trace = initial.exportJobId === jobId ? initial : null;
   const mixed = useMemo<InstagramAudioChoice | null>(
     () => (sound && trace ? { ...sound, audioVolume: trace.recommended.audioVolume, videoVolume: trace.recommended.videoVolume } : null),
     [sound, trace],
   );
 
-  if (error) {
-    return (
-      <p className="muted small" data-testid="mix-preview-error">
-        {error}
-      </p>
-    );
-  }
   if (!trace) return null;
 
   const { recommended, loudness } = trace;

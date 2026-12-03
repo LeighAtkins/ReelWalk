@@ -9,6 +9,8 @@ import "@fontsource-variable/noto-sans-jp/wght.css";
 import "@fontsource-variable/cormorant-garamond/wght.css";
 import "./globals.css";
 import type { Metadata, Viewport } from "next";
+import { StudioDestinationTabs } from "@/components/tab-bar";
+import { SkipLink } from "@/components/skip-link";
 import { WheelScroll } from "@/components/wheel-scroll";
 import { COUNTRY_SNIPPET } from "@/lib/currency";
 import { OG_IMAGE, SITE_URL } from "@/lib/site";
@@ -43,7 +45,9 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       <body>
         {/* Places the visitor once (rw_country) so the server can price every later page in A$ or US$ (ADR 0085). */}
         <script dangerouslySetInnerHTML={{ __html: COUNTRY_SNIPPET }} />
+        <SkipLink />
         {children}
+        <StudioDestinationTabs />
         <WheelScroll />
       </body>
     </html>

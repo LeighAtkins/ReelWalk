@@ -3,14 +3,15 @@ import Link from "next/link";
 import { insightsLine, instagramAudioLabel } from "@reelwalk/core";
 import { prisma, type ScheduledPostStatus } from "@reelwalk/db";
 import { cancelScheduled } from "@/app/scheduled-actions";
-import { AutoRefresh } from "@/components/auto-refresh";
+import { Suspense } from "react";
+import { QueueRefresh, ScheduledTime } from "@/components/scheduled-time";
 import { BackIcon, MusicIcon } from "@/components/icons";
 import { LocalTime } from "@/components/local-time";
 import { ScheduledSound } from "@/components/scheduled-sound";
 import { ScheduledStory } from "@/components/scheduled-story";
 import { SubmitButton } from "@/components/submit-button";
 import { TabBar } from "@/components/tab-bar";
-import { postInsights, type PostInsights } from "@/lib/instagram-messaging";
+import { postInsights } from "@/lib/instagram-messaging";
 import { getCurrentUser } from "@/lib/workspace";
 
 export const dynamic = "force-dynamic";
@@ -26,48 +27,44 @@ const LABELS: Record<ScheduledPostStatus, string> = {
 
 type Row = Awaited<ReturnType<typeof loadPosts>>[number];
 
-function loadPosts(workspaceId: string, upcoming: boolean) {
+function loadPosts(workspaceId: string, upcoming: boolean, filter: ScheduledPostStatus | undefined, page: number) {
   return prisma.scheduledPost.findMany({
-    where: { workspaceId, status: upcoming ? { in: ["SCHEDULED", "PUBLISHING"] } : { in: ["PUBLISHED", "FAILED", "CANCELLED"] } },
-    orderBy: { publishAt: upcoming ? "asc" : "desc" },
-    take: upcoming ? 120 : 30,
+    where: { workspaceId, status: { in: (upcoming ? ["SCHEDULED", "PUBLISHING"] as const : ["PUBLISHED", "FAILED", "CANCELLED"] as const).filter(value => !filter || value === filter) } },
+    orderBy: [{ publishAt: upcoming ? "asc" : "desc" }, { id: "asc" }],
+    skip: page * 30,
+    take: 31,
     include: {
       // A story cut has no reel of its own; its export (sourceJob) does (ADR 0065).
-      renderJob: { select: { caption: true, reel: { select: { id: true, title: true } }, sourceJob: { select: { reel: { select: { id: true, title: true } } } } } },
+      renderJob: { select: { caption: true, reel: { select: { id: true, title: true } }, sourceJob: { select: { id: true, reel: { select: { id: true, title: true } } } } } },
       stories: { where: { status: { in: ["SCHEDULED", "PUBLISHING"] } }, select: { id: true } },
     },
   });
 }
 
 /** The studio's queue of Instagram posts: what is coming, and what happened to the rest. */
-export default async function ScheduledPage({ searchParams }: { searchParams: Promise<{ cancelled?: string }> }) {
-  const { cancelled } = await searchParams;
+export default async function ScheduledPage({ searchParams }: { searchParams: Promise<{ cancelled?: string; status?: string; queue?: string; history?: string }> }) {
+  const { cancelled, status, queue, history } = await searchParams;
   const user = await getCurrentUser();
-  const [upcoming, past, account] = await Promise.all([
-    loadPosts(user.workspaceId, true),
-    loadPosts(user.workspaceId, false),
+  const filter = Object.keys(LABELS).find(key => key === status) as ScheduledPostStatus | undefined;
+  const pageNumber = (value?: string) => Math.max(0, Math.min(1000000, Math.floor(Number(value) || 0)));
+  const queuePage = pageNumber(queue);
+  const historyPage = pageNumber(history);
+  const pageHref = (q: number, h: number) => `/scheduled?status=${filter ?? "All"}&queue=${q}&history=${h}`;
+  const [upcomingRows, pastRows, account] = await Promise.all([
+    loadPosts(user.workspaceId, true, filter, queuePage),
+    loadPosts(user.workspaceId, false, filter, historyPage),
     prisma.socialAccount.findUnique({
       where: { workspaceId_provider: { workspaceId: user.workspaceId, provider: "instagram" } },
       select: { username: true, messagingToken: true },
     }),
   ]);
-  // Live numbers for posted reels (ADR 0027), read with the Instagram Login connection.
+  const upcoming = upcomingRows.slice(0, 30);
+  const past = pastRows.slice(0, 30);
   const token = account?.messagingToken;
-  const insights = new Map<string, PostInsights | "permission" | null>(
-    token
-      ? await Promise.all(
-          past
-            .filter((post) => post.kind === "REEL" && post.status === "PUBLISHED" && post.mediaId)
-            .map(async (post) => [post.id, await postInsights(token, post.mediaId!)] as const),
-        )
-      : [],
-  );
-  const needsReconnect = [...insights.values()].includes("permission");
-
   return (
     <>
       <main className="shell">
-        <AutoRefresh active={upcoming.some((post) => post.status === "PUBLISHING")} intervalMs={10_000} />
+        <QueueRefresh due={upcoming.find(post => post.status === "SCHEDULED")?.publishAt.getTime() ?? null} publishing={upcoming.some(post => post.status === "PUBLISHING")} />
         <header className="shell-head">
           <Link href="/account" className="btn btn-quiet" prefetch={false}>
             <BackIcon size={18} />
@@ -79,46 +76,58 @@ export default async function ScheduledPage({ searchParams }: { searchParams: Pr
           {account ? `Reels and stories queued to post to @${account.username}. ` : "Connect Instagram on the Account tab to schedule posts. "}
           Schedule one from an export&apos;s screen; times are shown in your time zone. A story goes out right after its reel, never before.
         </p>
+        <nav style={{ flexWrap: "wrap", justifyContent: "flex-start" }} className="field-row" aria-label="Filter scheduled posts">
+          <Link className="btn btn-quiet small" aria-current={!filter ? "page" : undefined} href="/scheduled">All</Link>
+          {Object.entries(LABELS).map(([key, label]) => <Link key={key} className="btn btn-quiet small" aria-current={filter === key ? "page" : undefined} href={`/scheduled?status=${key}`}>{label}</Link>)}
+        </nav>
         {cancelled === "1" ? (
           <p className="toast" role="status">
             Cancelled. Nothing will be posted.
           </p>
         ) : null}
+        {cancelled === "parent-late" && <p className="error small" role="alert">The Reel is already publishing or published, so its Story can no longer be removed.</p>}
+        {cancelled === "changed" && <p className="error small" role="alert">The post changed during cancellation. Refresh the queue and try again.</p>}
         {cancelled === "late" ? (
           <p className="error small" role="alert">
             That post had already started going out, so it could not be cancelled.
           </p>
         ) : null}
 
-        <section className="scheduled-section" aria-labelledby="upcoming-heading">
+        {(!filter || filter === "SCHEDULED" || filter === "PUBLISHING") && <section className="scheduled-section" aria-labelledby="upcoming-heading">
           <h2 id="upcoming-heading">Coming up</h2>
           {upcoming.length === 0 ? (
             <div className="empty">
               <strong>Nothing scheduled.</strong>
               <span className="muted small">Open a finished export and tap Schedule to post it later.</span>
+              <Link href="/exports?status=Ready">View finished exports</Link>
             </div>
           ) : (
             <ul className="export-list" data-testid="scheduled-upcoming">
               {upcoming.map((post) => (
-                <PostRow key={post.id} post={post} />
+                <PostRow key={post.id} post={post} query={pageHref(queuePage, historyPage).split("?")[1]!} />
               ))}
             </ul>
           )}
-        </section>
+          {queuePage > 0 && <Link href={pageHref(queuePage - 1, historyPage)}>Previous scheduled posts</Link>}
+          {upcomingRows.length > 30 && <Link href={pageHref(queuePage + 1, historyPage)}>Load more</Link>}
+        </section>}
 
-        {past.length > 0 ? (
+        {(past.length > 0 || historyPage > 0 || (filter && filter !== "SCHEDULED" && filter !== "PUBLISHING")) ? (
           <section className="scheduled-section" aria-labelledby="past-heading">
             <h2 id="past-heading">Earlier</h2>
-            {needsReconnect || (account && !token && past.some((post) => post.status === "PUBLISHED")) ? (
+            {account && !token && past.some((post) => post.status === "PUBLISHED") ? (
               <p className="muted small" data-testid="insights-reconnect">
                 To see views and watch time here, <Link href="/account#replies">reconnect Instagram on the Account tab</Link>.
               </p>
             ) : null}
             <ul className="export-list" data-testid="scheduled-past">
               {past.map((post) => (
-                <PostRow key={post.id} post={post} insights={insights.get(post.id)} />
+                <PostRow key={post.id} post={post} query={pageHref(queuePage, historyPage).split("?")[1]!} token={token} />
               ))}
             </ul>
+            {!past.length && <p>No matching posts. <Link href="/exports?status=Ready">View finished exports</Link></p>}
+            {historyPage > 0 && <Link href={pageHref(queuePage, historyPage - 1)}>Previous posts</Link>}
+            {pastRows.length > 30 && <Link href={pageHref(queuePage, historyPage + 1)}>Load more</Link>}
           </section>
         ) : null}
       </main>
@@ -127,14 +136,15 @@ export default async function ScheduledPage({ searchParams }: { searchParams: Pr
   );
 }
 
-function PostRow({ post, insights }: { post: Row; insights?: PostInsights | "permission" | null }) {
+function PostRow({ post, token, query }: { post: Row; query: string; token?: string | null }) {
   const reel = post.renderJob.reel ?? post.renderJob.sourceJob?.reel ?? null;
+  const version = post.renderJob.sourceJob?.id ?? post.renderJobId;
   const story = post.kind === "STORY";
   return (
     <li className="export-row scheduled-row" data-testid="scheduled-row" data-status={post.status} data-id={post.id} data-kind={post.kind}>
-      <span className="export-row-body">
+      <div className="export-row-body">
         {reel ? (
-          <Link href={`/reels/${reel.id}/export`} prefetch={false}>
+          <Link href={`/reels/${reel.id}/export?v=${version}`} prefetch={false}>
             {story ? `Story · ${reel.title}` : reel.title}
           </Link>
         ) : (
@@ -174,24 +184,23 @@ function PostRow({ post, insights }: { post: Row; insights?: PostInsights | "per
             {instagramAudioLabel({ title: post.audioTitle ?? post.audioId, artist: post.audioArtist })}
           </span>
         ) : null}
-        {insights && insights !== "permission" ? (
-          <span className="small" data-testid="scheduled-insights">
-            {insightsLine(insights)}
-          </span>
-        ) : null}
+        {token && post.kind === "REEL" && post.status === "PUBLISHED" && post.mediaId && <Suspense fallback={null}><Insights token={token} mediaId={post.mediaId} /></Suspense>}
         {post.status === "PUBLISHED" && post.permalink ? (
           <a className="link small" href={post.permalink} target="_blank" rel="noopener" data-testid="scheduled-permalink">
             Open on Instagram
           </a>
         ) : null}
+        {post.status === "SCHEDULED" && !post.afterPostId && <ScheduledTime id={post.id} date={post.publishAt} />}
+        {post.status === "FAILED" && reel && <Link className="link" href={`/reels/${reel.id}/export?v=${version}${story ? "#story" : ""}`}>{story ? "Retry Story" : "Schedule again"}</Link>}
         {post.status === "FAILED" && post.error ? (
           <span className="small error" data-testid="scheduled-error">
             {post.error}
           </span>
         ) : null}
-      </span>
+      </div>
       {post.status === "SCHEDULED" ? (
         <form action={cancelScheduled}>
+          <input type="hidden" name="query" value={query} />
           <input type="hidden" name="id" value={post.id} />
           <SubmitButton className="btn btn-quiet" pendingLabel="Cancelling…" testId="scheduled-cancel">
             Cancel
@@ -202,4 +211,10 @@ function PostRow({ post, insights }: { post: Row; insights?: PostInsights | "per
       )}
     </li>
   );
+}
+
+async function Insights({ token, mediaId }: { token: string; mediaId: string }) {
+  const result = await postInsights(token, mediaId);
+  if (result === "permission") return <Link data-testid="insights-reconnect" href="/account#replies">Reconnect Instagram to see insights</Link>;
+  return result ? <span className="small" data-testid="scheduled-insights">{insightsLine(result)}</span> : null;
 }

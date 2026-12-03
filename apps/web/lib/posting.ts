@@ -73,6 +73,12 @@ export async function ensureStoryCut(user: { id: string; workspaceId: string }, 
   const payload = storyCutPayload(parseReelExportPayload(job.payload), handle);
   const route = renderRouteFor(user.workspaceId);
   const created = await prisma.$transaction(async (tx) => {
+    await tx.$queryRaw`SELECT id FROM "RenderJob" WHERE id = ${job.id} AND "workspaceId" = ${user.workspaceId} FOR UPDATE`;
+    const winner = await tx.renderJob.findFirst({
+      where: { workspaceId: user.workspaceId, sourceJobId: job.id, kind: "STORY", status: { not: "FAILED" } },
+      select: { id: true, status: true },
+    });
+    if (winner) return winner;
     const story = await tx.renderJob.create({
       data: {
         route,
@@ -108,7 +114,7 @@ export function reelPostData(
     createdById: user.id,
     kind: "REEL",
     caption: job.reel?.caption ?? job.caption ?? "",
-    coverMs: reelCoverMs(job.reel?.timeline) ?? COVER_FRAME_MS,
+    coverMs: reelCoverMs(job.payload && typeof job.payload === "object" && "timeline" in job.payload ? job.payload.timeline : job.reel?.timeline) ?? COVER_FRAME_MS,
     publishAt: input.publishAt,
     aiGenerated: input.aiGenerated,
     ...(audio ? { audioId: audio.audioId, audioTitle: audio.title, audioArtist: audio.artist, audioVolume: audio.audioVolume, videoVolume: audio.videoVolume } : {}),

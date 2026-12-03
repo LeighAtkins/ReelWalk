@@ -14,15 +14,16 @@ const CHECKS: Record<string, string> = { scale: "Presenter's size", cameraContin
 const RESULTS = { pass: "looks right", fail: "needs fixing", uncertain: "not sure" } as const;
 
 type Review = { ok: true; editId: string; model: string; plan: DirectorPlan; baseline: Timeline; timeline: Timeline; applied: string[]; skipped: string[]; assets: LibraryAsset[]; evidence: { assetId: string; timesMs: number[] }[]; /** An Instagram sound the plan chose; the editor imports it when the review is applied. */ instagramPick?: InstagramAudioTrack | null; /** The editor's document generation the review was asked against (ADR 0048); absent on a review saved earlier. */ generation?: number };
-export function DirectorSheet({ reelId, timeline, generation, library, onApply, onAssets, onClose }: {
+export function DirectorSheet({ reelId, timeline, generation, snapshot, library, onApply, onAssets, onClose }: {
   reelId: string; timeline: Timeline; library: LibraryAsset[];
   /** The reel's current document generation: a review applies only against the generation it was asked for. */
   generation: number;
+  snapshot(): { timeline: Timeline; generation: number; caption: string };
   /** Applies a review as one step: the new generation and reel, or why not (the reel changed since, or the edit is not a valid reel). */
-  onApply(review: Review): Promise<{ ok: true; generation: number; timeline: Timeline } | { ok: false; reason: "stale" | "rejected"; message: string }>;
+  onApply(review: Review, cancelled?: () => boolean): Promise<{ ok: true; generation: number; timeline: Timeline } | { ok: false; reason: "stale" | "rejected"; message: string }>;
   /** Media the director brought in (AI takes made or considered), so the editor's library and picker know them. */
   onAssets?(assets: LibraryAsset[]): void;
-  onClose(): void;
+  onClose(notice?: string): void;
 }) {
   const [brief, setBrief] = useState("");
   const [extra, setExtra] = useState<LibraryAsset[]>([]);
@@ -41,7 +42,13 @@ export function DirectorSheet({ reelId, timeline, generation, library, onApply, 
   // With AI_JOBS_DURABLE the run's round, spend and stop flag are saved (ADR 0049): this sheet is a view of it.
   const [durable, setDurable] = useState(false);
   const [savedRun, setSavedRun] = useState<PublicDirectorRun | null>(null);
-  const stopSaved = useRef(false);
+  const runVersion = useRef(0);
+  const cancel = () => {
+    runVersion.current++;
+  };
+  useEffect(() => cancel, []);
+  const [discovery, setDiscovery] = useState<"loading" | "ready" | "error">("loading");
+  const submittedShot = useRef(false);
   /** Why the server refused the last review start ("busy", "reviewed": another tab has this round). */
   const refused = useRef<string | null>(null);
   const media = [...new Map([...library, ...extra].map(a => [a.id, a])).values()];
@@ -63,7 +70,12 @@ export function DirectorSheet({ reelId, timeline, generation, library, onApply, 
     const data = await response.json(); setHistory(data.records); setPending(data.pending ?? []);
     setDurable(Boolean(data.durable)); if (data.run !== undefined) setSavedRun(data.run);
   }
-  useEffect(() => { void reloadHistory().catch(() => setMessage("Saved reviews could not be loaded. Refresh before starting another request.")); }, [reelId]);
+  async function discover() {
+    setDiscovery("loading");
+    try { await reloadHistory(); setDiscovery("ready"); }
+    catch { setDiscovery("error"); }
+  }
+  useEffect(() => { void discover(); }, [reelId]);
   async function acceptResult(result: Review | { ok: false; message: string }) {
     if (!result.ok) { setMessage(result.message); return; }
     setReview(result); setMessage("Here is what Opus suggests. Nothing has changed yet."); await reloadHistory();
@@ -77,7 +89,7 @@ export function DirectorSheet({ reelId, timeline, generation, library, onApply, 
     const used = new Set(base.clips.map(c => c.assetId));
     return { ids: assets.filter(a => !used.has(a.id) && a.kind === "VIDEO").map(a => a.id).slice(0, 4), assets };
   }
-  async function direct(request = brief, base = timeline, runId: string | null = null, baseGeneration = generation, workflowRunId: string | null = null): Promise<Review | null> {
+  async function direct(request = brief, base = timeline, runId: string | null = null, baseGeneration = generation, workflowRunId: string | null = null, token = runVersion.current): Promise<Review | null> {
     setBusy(true); setMessage("Opus is getting your clips ready…");
     try {
       const key = JSON.stringify({ request, base, runId, workflowRunId });
@@ -90,8 +102,10 @@ export function DirectorSheet({ reelId, timeline, generation, library, onApply, 
         retry.current = { key, body: { requestId: crypto.randomUUID(), request, timeline: base, candidates, evidence, ...(runId ? { runId } : {}), ...(workflowRunId ? { workflowRunId } : {}) } };
       }
       setMessage("Opus is watching the frames and working out what to change. This takes a minute or two…");
+      if (runVersion.current !== token) return null;
       const answer = await runAiJob<Review>(`/api/reels/${reelId}/director`, retry.current.body);
-      const result = answer.ok ? { ...answer, generation: baseGeneration } : answer;
+      if (runVersion.current !== token) return null;
+      const result = answer.ok ? { ...answer, generation: sameTimeline(answer.baseline, base) ? baseGeneration : -1 } : answer;
       // A failed request keeps its id on the server, so asking again with the same brief would only fetch the same failure back.
       refused.current = result.ok ? null : ((result as { reason?: string }).reason ?? null);
       if (!result.ok) retry.current = null;
@@ -105,6 +119,7 @@ export function DirectorSheet({ reelId, timeline, generation, library, onApply, 
     const deadline = Date.now() + 20 * 60_000;
     while (Date.now() < deadline && !state.stop) {
       await new Promise(resolve => setTimeout(resolve, 10_000));
+      if (state.stop) return null;
       const response = await fetch("/api/ai/generations", { cache: "no-store" }).catch(() => null);
       if (!response?.ok) continue;
       const data = await response.json() as { jobs: { id: string; status: string; asset: LibraryAsset | null }[] };
@@ -116,16 +131,17 @@ export function DirectorSheet({ reelId, timeline, generation, library, onApply, 
   }
   /** "Make it for me": review, apply, make the first shot that fits the budget, let Opus check it, repeat. */
   async function run() {
-    const state = { runId: null as string | null, spent: 0, round: 0, stop: false };
+    const token = ++runVersion.current;
+    const state = { runId: null as string | null, spent: 0, round: 0, get stop() { return token !== runVersion.current; } };
     loop.current = state; setRunning(true);
     let request = brief, base = timeline, baseGeneration = generation;
     try {
       for (;;) {
-        const result = await direct(request, base, state.runId, baseGeneration);
+        const result = await direct(request, base, state.runId, baseGeneration, null, token);
         if (!result || state.stop) return;
         state.runId ??= result.editId;
         if (result.applied.length || result.plan.edit.caption) {
-          const applied = await onApply(result);
+          const applied = await onApply(result, () => state.stop);
           if (!applied.ok) { setMessage(applied.reason === "stale" ? "The timeline changed while Opus was working, so the run stopped before making anything." : `The run stopped before making anything: ${applied.message}`); return; }
           base = applied.timeline; baseGeneration = applied.generation;
         }
@@ -133,6 +149,8 @@ export function DirectorSheet({ reelId, timeline, generation, library, onApply, 
         if (step.kind === "done") { setMessage(step.reason); return; }
         const shot = result.plan.shots[step.index];
         setBusy(true);
+        if (state.stop) return;
+        submittedShot.current = true;
         const response = await fetch(`/api/reels/${reelId}/director/generate`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ editId: result.editId, index: step.index, quotedCredits: step.credits, approved: true, auto: { runId: state.runId, budgetCredits: budget }, ...withPresenter }) });
         const data = await response.json(); if (!response.ok) throw new Error(data.error ?? "Generation did not start.");
         state.spent += step.credits; state.round += 1;
@@ -140,13 +158,14 @@ export function DirectorSheet({ reelId, timeline, generation, library, onApply, 
         setMessage(`Making "${shot.title}" · ${state.spent} of ${budget} credits used. Opus will check it when it is ready, in a few minutes…`);
         const asset = await waitForTake(data.id, state);
         if (state.stop) { setMessage(`Stopped. "${shot.title}" will still finish and appear in your media.`); return; }
+        submittedShot.current = false;
         if (!asset) { setMessage(`"${shot.title}" did not come out, so the run stopped. A failed shot's credit is returned.`); return; }
         setExtra(prev => [...prev, asset]);
         onAssets?.([asset]);
         request = directorLoopBrief(brief, state.round, { title: shot.title, fileName: asset.fileName });
       }
     } catch (error) { setMessage(error instanceof Error ? error.message : "The run stopped. Check saved reviews before starting another."); }
-    finally { loop.current = null; setRunning(false); setBusy(false); }
+    finally { submittedShot.current = false; loop.current = null; setRunning(false); setBusy(false); }
   }
   async function runPost(runId: string, body: unknown): Promise<PublicDirectorRun> {
     const response = await fetch(`/api/reels/${reelId}/director/runs/${runId}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
@@ -162,10 +181,12 @@ export function DirectorSheet({ reelId, timeline, generation, library, onApply, 
    * or a web restart. Frames are still sampled here, in the editor tab.
    */
   async function runSaved(existing: PublicDirectorRun | null) {
-    stopSaved.current = false; setRunning(true);
+    const token = ++runVersion.current;
+    const cancelled = () => token !== runVersion.current;
+    setRunning(true);
     let run = existing;
     // "succeeded" only when the loop decided it was done; every other ending is recorded as the failure it is.
-    const end = async (text: string, outcome: "succeeded" | "failed" = "failed") => { setMessage(text); if (run) await runPost(run.id, { action: "finish", message: text, outcome }).catch(() => undefined); };
+    const end = async (text: string, outcome: "succeeded" | "failed" = "failed") => { if (cancelled()) return; setMessage(text); if (run) await runPost(run.id, { action: "finish", message: text, outcome }).catch(() => undefined); };
     try {
       if (!run) {
         const response = await fetch(`/api/reels/${reelId}/director/runs`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ requestId: crypto.randomUUID(), brief, budgetCredits: budget }) });
@@ -174,9 +195,10 @@ export function DirectorSheet({ reelId, timeline, generation, library, onApply, 
       }
       const original = run.state.brief ?? brief;
       // The editor's document generation the next review is asked against (ADR 0048): now, then after each apply.
-      let baseGeneration = generation;
+      let reviewedBase = { timeline, generation };
+      const changed = "Your reel changed since this run paused — start a fresh review to include your latest edits.";
       for (let resumed = Boolean(existing), follow = false; ; resumed = follow, follow = false) {
-        if (stopSaved.current || run.cancelRequested) return;
+        if (cancelled() || run.cancelRequested) return;
         const last = run.steps.at(-1);
         let result: Review | null;
         if (last && run.steps.length === run.round + 1) {
@@ -184,6 +206,7 @@ export function DirectorSheet({ reelId, timeline, generation, library, onApply, 
           if (last.status === "QUEUED" || last.status === "RUNNING") {
             setBusy(true); setMessage("Opus is still reviewing this round…");
             const answer = await waitForAiJob<Review>(last.id).finally(() => setBusy(false));
+            if (cancelled()) return;
             await acceptResult(answer);
             if (!answer.ok) { await end(answer.message); return; }
             result = answer;
@@ -192,22 +215,32 @@ export function DirectorSheet({ reelId, timeline, generation, library, onApply, 
           else { await end(last.error ?? "Opus could not finish this round, so the run stopped."); return; }
         } else {
           // The next review: the first from the brief, later ones check the take the last round made.
-          let request = original, base = timeline;
+          let request = original, base = reviewedBase.timeline;
           const previous = last?.result as Review | null | undefined;
           if (previous) {
             // The run expects the next review to start from what the last one left (its edit if it had one).
-            base = previous.applied.length > 0 || previous.plan.edit.caption ? previous.timeline : previous.baseline;
+            if (resumed) {
+              base = previous.applied.length > 0 || previous.plan.edit.caption ? previous.timeline : previous.baseline;
+              if (!sameTimeline(base, snapshot().timeline)) { setMessage(changed); return; }
+            }
             const awaiting = run.state.awaiting;
             if (awaiting) {
               setMessage(`Waiting for "${awaiting.title}"…`);
-              const asset = await waitForTake(awaiting.generationId, { get stop() { return stopSaved.current; } });
-              if (stopSaved.current) return;
+              const asset = await waitForTake(awaiting.generationId, { get stop() { return cancelled(); } });
+              if (cancelled()) return;
               if (!asset) { await end(`"${awaiting.title}" did not come out, so the run stopped. A failed shot's credit is returned.`); return; }
               setExtra(prev => [...prev, asset]); onAssets?.([asset]);
               request = directorLoopBrief(original, run.round, { title: awaiting.title, fileName: asset.fileName });
             }
           }
-          result = await direct(request, base, run.state.firstEditId ?? null, baseGeneration, run.id);
+          const live = snapshot();
+          if (!sameTimeline(base, live.timeline) || (!resumed && live.generation !== reviewedBase.generation)) {
+            setMessage(changed);
+            return;
+          }
+          reviewedBase = live;
+          result = await direct(request, live.timeline, run.state.firstEditId ?? null, live.generation, run.id, token);
+          if (cancelled()) return;
           if (!result && (refused.current === "busy" || refused.current === "reviewed")) {
             // Another tab started this round's review first: follow it rather than ending the run under it.
             setMessage("This run is going on in another tab; following it…");
@@ -220,14 +253,21 @@ export function DirectorSheet({ reelId, timeline, generation, library, onApply, 
           if (!result) { await end("Opus could not finish this round, so the run stopped. Check saved reviews before starting another."); return; }
           run = await runPost(run.id, { action: "note", message: "Opus reviewed this round." });
         }
-        if (stopSaved.current) return;
+        if (cancelled()) return;
         // Apply the review once: after a reload the editor may already show it.
         const changes = result.applied.length > 0 || Boolean(result.plan.edit.caption);
-        const alreadyApplied = resumed && sameTimeline(result.timeline, timeline);
+        const live = snapshot();
+        const alreadyApplied = resumed && sameTimeline(result.timeline, live.timeline)
+          && (!result.plan.edit.caption || result.plan.edit.caption === live.caption);
+        if (resumed && !alreadyApplied && !sameTimeline(result.baseline, live.timeline)) {
+          setMessage(changed);
+          return;
+        }
+        if (resumed) reviewedBase = live;
         if (changes && !alreadyApplied) {
-          const applied = await onApply(result);
+          const applied = await onApply(result, cancelled);
           if (!applied.ok) { await end(applied.reason === "stale" ? "The timeline changed while Opus was working, so the run stopped before making anything." : `The run stopped before making anything: ${applied.message}`); return; }
-          baseGeneration = applied.generation;
+          reviewedBase = applied;
         }
         const reviewStep = run.steps.at(-1)!;
         if (changes) run = await runPost(run.id, { action: "note", appliedStepId: reviewStep.id });
@@ -236,6 +276,7 @@ export function DirectorSheet({ reelId, timeline, generation, library, onApply, 
         const shot = result.plan.shots[step.index];
         const review = result;
         setBusy(true);
+        if (cancelled()) return;
         // Approving the same review and shot again reuses its generation (ADR 0034), so a resumed run never pays twice.
         const response = await fetch(`/api/reels/${reelId}/director/generate`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ editId: review.editId, index: step.index, quotedCredits: step.credits, approved: true, auto: { runId: run.state.firstEditId ?? review.editId, budgetCredits: run.budgetCredits }, ...withPresenter }) });
         const data = await response.json(); setBusy(false); if (!response.ok) throw new Error(data.error ?? "Generation did not start.");
@@ -247,7 +288,7 @@ export function DirectorSheet({ reelId, timeline, generation, library, onApply, 
     finally { setRunning(false); setBusy(false); }
   }
   async function stopRun() {
-    stopSaved.current = true; if (loop.current) loop.current.stop = true;
+    cancel();
     setMessage("Stopping after the current step…");
     if (savedRun) await runPost(savedRun.id, { action: "stop", message: "Stopped." }).catch(() => undefined);
   }
@@ -266,7 +307,15 @@ export function DirectorSheet({ reelId, timeline, generation, library, onApply, 
     finally { setApproving(null); }
   }
   const current = review && (review.generation !== undefined ? review.generation === generation : sameTimeline(review.baseline, timeline));
-  return <Sheet title="Ask Opus" onClose={onClose}>
+  return <Sheet title="Ask Opus" onClose={() => {
+    cancel();
+    onClose(running && durable ? "Run paused. Continue it from saved direction." : loop.current ? submittedShot.current
+      ? "Any shot already submitted will finish in Media. No further shots will start."
+      : "Director stopped. No further shots will start." : undefined);
+  }}>
+    {discovery === "loading" && <p role="status">Loading saved direction…</p>}
+    {discovery === "error" && <p role="alert">Could not load saved direction. <button type="button" onClick={discover}>Retry</button></p>}
+    {running && !durable && <p role="status">Closing stops this run. Any shot already submitted will finish in Media. No further shots will start.</p>}
     <p className="muted">Tell Opus what you think, the way you would tell an editor. It looks through every clip, including AI takes you have not used, and suggests fixes. Nothing changes until you tap Apply, and new AI shots always ask first.</p>
     {savedRun && !running ? <section aria-label="Saved run">
       <p className="small"><strong>A “make it for me” run is in progress</strong> · round {savedRun.round + 1} of {savedRun.maxRounds + 1} · {savedRun.spentCredits} of {savedRun.budgetCredits} credits used{savedRun.state.awaiting ? ` · waiting for “${savedRun.state.awaiting.title}”` : ""}</p>
@@ -284,7 +333,7 @@ export function DirectorSheet({ reelId, timeline, generation, library, onApply, 
     </fieldset>
     {running
       ? <button type="button" className="btn btn-quiet btn-block" onClick={() => { void stopRun(); }}>Stop the run</button>
-      : <button type="button" className="btn btn-signal btn-block" disabled={busy || brief.trim().length < 3} onClick={() => { void (mode === "auto" ? (durable ? runSaved(null) : run()) : direct()); }}>{busy ? "Opus is working…" : mode === "auto" ? `Make it for me · up to ${budget} ${budget === 1 ? "credit" : "credits"}` : "Ask Opus"}</button>}
+      : <button type="button" className="btn btn-signal btn-block" disabled={busy || brief.trim().length < 3 || (mode === "auto" && (discovery !== "ready" || Boolean(savedRun)))} onClick={() => { void (mode === "auto" ? (durable ? runSaved(null) : run()) : direct()); }}>{busy ? "Opus is working…" : mode === "auto" ? `Make it for me · up to ${budget} ${budget === 1 ? "credit" : "credits"}` : "Ask Opus"}</button>}
     <PresenterPicker library={media} value={presenterId} onChange={setPresenterId} onAssets={assets => { setExtra(prev => [...prev, ...assets]); onAssets?.(assets); }} disabled={busy || running} />
     {message ? <p role="status" className="small">{message}</p> : null}
     {history.length > 0 ? <details><summary>Earlier suggestions ({history.length})</summary>{history.map(h => <button key={h.editId} type="button" className="btn btn-quiet btn-block" disabled={busy} onClick={() => setReview(h)}>{h.plan.note.slice(0, 110)}</button>)}</details> : null}

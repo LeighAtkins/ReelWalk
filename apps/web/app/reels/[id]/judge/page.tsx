@@ -1,13 +1,14 @@
 import type { Metadata } from "next";
 import Link from "next/link";
 import { notFound } from "next/navigation";
-import { judgeTimesMs, timelineDurationMs, VARIANT_HOOK_LABELS, type VariantHook } from "@reelwalk/core";
+import { judgeTimesMs, timelineDurationMs } from "@reelwalk/core";
 import { prisma } from "@reelwalk/db";
 import { BackIcon } from "@/components/icons";
 import { ChecksList } from "@/components/render-checks";
 import { RunChecks } from "@/components/run-checks";
 import { formatDuration } from "@/lib/format";
 import { ensureChecks, exportTimeline, ffmpegAvailable, type ChecksResult } from "@/lib/render-verify";
+import { comparisonEntries } from "@/components/editor/comparison-entries";
 import { findVariantSet } from "@/lib/variants";
 import { getCurrentUser } from "@/lib/workspace";
 
@@ -32,28 +33,25 @@ export default async function JudgePage({ params }: { params: Promise<{ id: stri
   if (!reel) notFound();
 
   const set = await findVariantSet(user.workspaceId, reel.id);
-  const siblings = set ? set.variants.filter((variant) => variant.reelId !== reel.id) : [];
-  const reelIds = [reel.id, ...siblings.map((variant) => variant.reelId)];
+  const comparisons = comparisonEntries(reel, set);
+  const reelIds = comparisons.map(entry => entry.reelId);
   // Each reel's newest finished export, with its file and the timeline it was rendered from.
-  const jobs = await prisma.renderJob.findMany({
-    where: { workspaceId: user.workspaceId, reelId: { in: reelIds }, kind: "REEL", status: "SUCCEEDED", output: { isNot: null } },
+  const jobs = await Promise.all(reelIds.map(reelId => prisma.renderJob.findFirst({
+    where: { workspaceId: user.workspaceId, reelId, kind: "REEL", status: "SUCCEEDED", output: { isNot: null } },
     orderBy: { createdAt: "desc" },
     include: { output: true },
-  });
+  })));
   const newest = new Map<string, (typeof jobs)[number]>();
-  for (const job of jobs) if (job.reelId && !newest.has(job.reelId)) newest.set(job.reelId, job);
+  for (const job of jobs) if (job?.reelId && !newest.has(job.reelId)) newest.set(job.reelId, job);
 
   const entries: Entry[] = [];
-  for (const reelId of reelIds) {
-    const job = newest.get(reelId);
+  for (const entry of comparisons) {
+    const job = newest.get(entry.reelId);
     if (!job?.output) continue;
-    const variant = siblings.find((v) => v.reelId === reelId);
     const timeline = exportTimeline(job.payload);
     const result = await ensureChecks(job, { compute: false }).catch((): ChecksResult => ({ checks: null, source: "none", reason: "The checks could not be read." }));
     entries.push({
-      reelId,
-      title: variant ? variant.reel.title : reel.title,
-      label: variant ? `${VARIANT_HOOK_LABELS[variant.hook as VariantHook] ?? variant.hook} · ${variant.lengthS} s` : set ? "the original" : null,
+      ...entry,
       jobId: job.id,
       durationMs: timeline ? timelineDurationMs(timeline) : result.checks?.durationMs ?? 0,
       result,
@@ -77,7 +75,7 @@ export default async function JudgePage({ params }: { params: Promise<{ id: stri
           <h1>Judge</h1>
           <p className="muted small" style={{ marginTop: 6 }}>
             The opening a viewer decides on, and the last moment before it loops, cut from each export. Blocks are what stop a post.
-            {unexported > 0 ? ` ${unexported} ${unexported === 1 ? "variant has" : "variants have"} no finished export yet.` : ""}
+            {unexported > 0 ? ` ${unexported} ${unexported === 1 ? "reel has" : "reels have"} no finished export yet.` : ""}
           </p>
           {!frames ? (
             <p className="error small" role="alert" data-testid="judge-no-ffmpeg">
@@ -107,14 +105,14 @@ export default async function JudgePage({ params }: { params: Promise<{ id: stri
                 {frames ? (
                   <div className="judge-strip" aria-label="Opening and ending frames">
                     {opening.map((ms) => (
-                      <figure className="judge-frame" key={`o${ms}`} id={`t${ms}`}>
+                      <figure className="judge-frame" key={`o${ms}`} id={`${entry.reelId}-t${ms}`}>
                         <img src={src(ms)} alt={`Frame at ${ms / 1000} s`} width={FRAME_W} height={Math.round((FRAME_W * 16) / 9)} loading="lazy" />
                         <figcaption>{(ms / 1000).toFixed(1)} s</figcaption>
                       </figure>
                     ))}
                     {ending.length ? <span className="judge-gap" aria-hidden /> : null}
                     {ending.map((ms, index) => (
-                      <figure className="judge-frame" key={`e${ms}`} id={`t${ms}`}>
+                      <figure className="judge-frame" key={`e${ms}`} id={`${entry.reelId}-t${ms}`}>
                         <img src={src(ms)} alt={`Frame at ${(ms / 1000).toFixed(2)} s`} width={FRAME_W} height={Math.round((FRAME_W * 16) / 9)} loading="lazy" />
                         <figcaption>{index === ending.length - 1 ? "last" : `−${((entry.durationMs - ms) / 1000).toFixed(1)} s`}</figcaption>
                       </figure>
@@ -128,7 +126,7 @@ export default async function JudgePage({ params }: { params: Promise<{ id: stri
                         Posting is blocked: {entry.result.checks.blockReasons[0]}
                       </p>
                     ) : null}
-                    <ChecksList checks={entry.result.checks} />
+                    <ChecksList checks={entry.result.checks} prefix={entry.reelId} judgeHref={frames ? "" : undefined} />
                   </>
                 ) : (
                   <p className="muted small">

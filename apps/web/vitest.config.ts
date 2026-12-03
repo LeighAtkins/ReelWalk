@@ -7,5 +7,8 @@ export default defineConfig({
   resolve: { alias: { "@": fileURLToPath(new URL(".", import.meta.url)) } },
   test: {
     include: ["components/**/*.test.ts", "lib/**/*.test.ts"],
+    // Bound worker contention across 100+ test files so CPU-bound tests (such as
+    // audio-samples.test.ts) are not starved past their unchanged 5s timeout.
+    maxWorkers: 4,
   },
 });

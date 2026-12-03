@@ -1,4 +1,5 @@
 import { describeRecipe, recipeGaps, styleRecipeSchema, type StyleRecipe } from "@reelwalk/core";
+import { canRetryReference, recoverableReferenceStatuses } from "./reference-status";
 import { prisma } from "@reelwalk/db";
 import { startWorkerStepRun } from "./workflows";
 
@@ -9,7 +10,7 @@ import { startWorkerStepRun } from "./workflows";
  * pasted URL is kept only as a note of where the reel came from.
  */
 
-export const REFERENCE_STATUSES = ["measuring", "reading", "ready", "failed"] as const;
+export const REFERENCE_STATUSES = ["pending", "uploading", "measuring", "reading", "ready", "failed"] as const;
 export type ReferenceStatus = (typeof REFERENCE_STATUSES)[number];
 
 /** The step's request id: one reading per reference and version of the reader. */
@@ -59,12 +60,12 @@ export function referenceView(row: Row): StyleReferenceView {
 }
 
 export async function listStyleReferences(workspaceId: string, take = 50): Promise<StyleReferenceView[]> {
-  const rows = await prisma.styleReference.findMany({ where: { workspaceId }, orderBy: { createdAt: "desc" }, take, select });
+  const rows = await prisma.styleReference.findMany({ where: { workspaceId, status: { not: "discarded" } }, orderBy: { createdAt: "desc" }, take, select });
   return rows.map(referenceView);
 }
 
 export async function getStyleReference(workspaceId: string, id: string): Promise<StyleReferenceView | null> {
-  const row = await prisma.styleReference.findFirst({ where: { id, workspaceId }, select });
+  const row = await prisma.styleReference.findFirst({ where: { id, workspaceId, status: { not: "discarded" } }, select });
   return row ? referenceView(row) : null;
 }
 
@@ -91,16 +92,29 @@ export async function startStyleReference(input: {
   const reference = await prisma.styleReference.upsert({
     where: { mediaAssetId: asset.id },
     update: {},
-    create: { workspaceId: user.workspaceId, mediaAssetId: asset.id, title, sourceUrl },
+    create: { workspaceId: user.workspaceId, mediaAssetId: asset.id, title, sourceUrl, status: "pending" },
     select: { id: true, workspaceId: true, status: true },
   });
-  if (reference.workspaceId !== user.workspaceId) return { ok: false, status: 404, message: "That upload is not in this workspace." };
-  if (reference.status === "failed") {
-    await prisma.styleReference.update({ where: { id: reference.id }, data: { status: "measuring", error: null } });
+  if (reference.status === "discarded" || reference.workspaceId !== user.workspaceId) return { ok: false, status: 404, message: "That upload is not in this workspace." };
+  if (canRetryReference(reference.status)) {
+    const claim = await prisma.styleReference.updateMany({
+      where: { id: reference.id, workspaceId: user.workspaceId, status: { in: [...recoverableReferenceStatuses] } },
+      data: { status: "measuring", error: null },
+    });
+    if (!claim.count) return { ok: false, status: 409, message: "This reference changed. Refresh its status." };
   }
-  const started = await startWorkerStepRun({ user, kind: "reference-read", requestId: referenceReadRequestId(reference.id), payload: { referenceId: reference.id } });
+  const started = await startWorkerStepRun({ user, kind: "reference-read", requestId: referenceReadRequestId(reference.id), payload: { referenceId: reference.id } }).catch(async () => {
+    // Queue creation may have committed before the worker wake-up failed.
+    const run = await prisma.workflowRun.findUnique({
+      where: { workspaceId_kind_requestId: { workspaceId: user.workspaceId, kind: "reference-read", requestId: referenceReadRequestId(reference.id) } },
+      select: { steps: { where: { index: 0 }, select: { id: true, status: true } } },
+    });
+    const step = run?.steps[0];
+    if (step && step.status !== "FAILED") return { ok: true as const, jobId: step.id, resumed: true };
+    return { ok: false as const, status: 503, message: "Could not start analysis. Retry this reference." };
+  });
   if (!started.ok) {
-    await prisma.styleReference.update({ where: { id: reference.id }, data: { status: "failed", error: started.message.slice(0, 300) } });
+    await prisma.styleReference.updateMany({ where: { id: reference.id, status: "measuring" }, data: { status: "failed", error: started.message.slice(0, 300) } });
     return { ok: false, status: started.status, message: started.message };
   }
   const view = await getStyleReference(user.workspaceId, reference.id);

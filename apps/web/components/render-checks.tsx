@@ -8,7 +8,7 @@ const IMPACT_LABEL = { hook: "hook", hold: "hold", finish: "finish" } as const;
 const seconds = (ms: number) => `${(ms / 1000).toFixed(ms % 1000 === 0 ? 0 : 1)} s`;
 
 /** The checks of a render (ADR 0071) as a list: blocks first, each with its impact on the watch. */
-export function ChecksList({ checks, judgeHref }: { checks: RenderChecks; judgeHref?: string }) {
+export function ChecksList({ checks, judgeHref, prefix }: { checks: RenderChecks; judgeHref?: string; prefix?: string }) {
   if (!checks.checks.length) {
     return (
       <p className="verify-clear small" data-testid="checks-clear">
@@ -26,8 +26,8 @@ export function ChecksList({ checks, judgeHref }: { checks: RenderChecks; judgeH
               <strong>{check.title}</strong>
               <span className="chip verify-impact">{IMPACT_LABEL[check.impact]}</span>
               {check.atMs !== undefined ? (
-                judgeHref ? (
-                  <Link className="link small" href={`${judgeHref}#t${Math.round(check.atMs)}`} prefetch={false}>
+                judgeHref !== undefined ? (
+                  <Link className="link small" href={`${judgeHref}#${prefix ? prefix + "-" : ""}t${Math.round(check.atMs)}`} prefetch={false}>
                     at {seconds(check.atMs)}
                   </Link>
                 ) : (
@@ -67,7 +67,7 @@ export function RenderChecksPanel({ jobId, reelId, result }: { jobId: string; re
               {checks.blockReasons.length > 1 ? ` (+${checks.blockReasons.length - 1} more)` : ""}. Fix it in the editor and export again, or post anyway below.
             </p>
           ) : null}
-          <ChecksList checks={checks} judgeHref={judgeHref} />
+          <ChecksList checks={checks} judgeHref={judgeHref} prefix={reelId} />
           <p className="muted small verify-foot">
             {checks.facts.frames ? `${checks.facts.frames.count} frames read` : "Timeline only"}
             <span data-testid="checks-audio" data-available={checks.audio.available ? "true" : "false"}>

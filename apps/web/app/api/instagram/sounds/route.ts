@@ -19,6 +19,7 @@ export async function POST(request: Request) {
   } catch {
     return Response.json({ ok: false, error: "Could not read the request." }, { status: 400 });
   }
+  if (!body || typeof body !== "object" || Array.isArray(body)) return Response.json({ ok: false, error: "Could not read the request." }, { status: 400 });
   if (body.action === "search") return Response.json(await searchInstagramSounds({ type: String(body.type ?? "music"), query: String(body.query ?? "") }));
   if (body.action === "popular") return Response.json(await popularInstagramSounds({ moods: body.moods, reelMs: body.reelMs }));
   if (body.action === "choose") {

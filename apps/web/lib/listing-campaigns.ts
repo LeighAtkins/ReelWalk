@@ -12,6 +12,10 @@ const keySchema = z.string().uuid();
 const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const tokenHash = (token: string) => createHash("sha256").update(token).digest("hex");
 export class CampaignError extends Error {}
+function domainResult<T>(work: () => T): T {
+  try { return work(); }
+  catch (error) { if (error instanceof Error) throw new CampaignError(error.message); throw error; }
+}
 function fail(message: string): never { throw new CampaignError(message); }
 
 async function lockCampaign(tx: Tx, workspaceId: string, id: string) {
@@ -44,7 +48,7 @@ export async function createListingCampaign(user: User, raw: unknown): Promise<s
     const ids = referencedAssetIds(timeline);
     const available = await tx.mediaAsset.count({ where: { id: { in: ids }, ...mediaScope(user.workspaceId) } });
     if (available !== ids.length) fail("Some source media is unavailable. Repair the source reel first.");
-    const cuts = buildListingCampaign(timeline, input.facts);
+    const cuts = domainResult(() => buildListingCampaign(timeline, input.facts));
     const campaign = await tx.listingCampaign.create({ data: { workspaceId: user.workspaceId, sourceReelId: source.id, title: input.title, requestKey: input.requestKey, creationHash, facts: input.facts } });
     for (const cut of cuts) {
       const reel = await tx.reel.create({ data: { workspaceId: user.workspaceId, title: `${input.title} · ${cut.role}`.slice(0, 80), timeline: cut.timeline, caption: cut.caption } });
@@ -81,9 +85,9 @@ export async function updateListingCampaign(user: User, id: string, raw: unknown
       if (input.reels[reel.id] !== reel.revision) fail("A campaign cut changed in another tab. Reload to keep that edit before applying details.");
       if (reel.caption !== output.boundCaption) fail(`The ${output.role} caption was edited separately. Restore its campaign caption before applying shared details.`);
       const current = parseTimeline(reel.timeline);
-      const expected = applyCampaignFacts(current, previousFacts, output.role as CampaignRole);
+      const expected = domainResult(() => applyCampaignFacts(current, previousFacts, output.role as CampaignRole));
       if (JSON.stringify(current.details) !== JSON.stringify(expected.details) || (output.role === "open-home" && current.texts.find((text) => text.id === "campaign-open-home")?.text !== `Open home · ${previousFacts.openHome}`)) fail(`The ${output.role} facts were edited separately. Restore the shared facts in that cut before applying.`);
-      const timeline = applyCampaignFacts(current, input.facts, output.role as CampaignRole);
+      const timeline = domainResult(() => applyCampaignFacts(current, input.facts, output.role as CampaignRole));
       const caption = campaignCaption(input.facts, output.role as CampaignRole);
       await tx.reel.update({ where: { id: reel.id }, data: { timeline, caption, revision: { increment: 1 } } });
       await tx.campaignOutput.update({ where: { id: output.id }, data: { appliedRevision: campaign.revision + 1, boundCaption: caption } });
@@ -112,7 +116,7 @@ export async function exportCampaignOutput(user: User, id: string, reelId: strin
   return result.jobId;
 }
 
-export async function createCampaignReview(user: User, campaignId: string, outputId: string, exportId: string): Promise<string> {
+export async function createCampaignReview(user: User, campaignId: string, outputId: string, exportId: string, expectedReviewId?: string): Promise<string> {
   const token = randomBytes(24).toString("base64url");
   await prisma.$transaction(async (tx) => {
     const campaign = await lockCampaign(tx, user.workspaceId, campaignId);
@@ -122,6 +126,10 @@ export async function createCampaignReview(user: User, campaignId: string, outpu
     const reel = await tx.reel.findUniqueOrThrow({ where: { id: member.reelId } });
     const job = await tx.renderJob.findFirst({ where: { id: exportId, reelId: reel.id, workspaceId: user.workspaceId, kind: "REEL", status: "SUCCEEDED", output: { isNot: null } } });
     if (!job || timelineGeneration(parseReelExportPayload(job.payload).timeline) !== timelineGeneration(reel.timeline) || job.caption !== reel.caption) fail("Export the current cut before requesting review.");
+    if (expectedReviewId !== undefined) {
+      const active = await tx.campaignReview.findFirst({ where: { outputId, exportId, revokedAt: null, expiresAt: { gt: new Date() }, reelRevision: reel.revision, factRevision: campaign.revision, caption: reel.caption } });
+      if ((active?.id ?? "") !== expectedReviewId) fail("The review link changed. Check the current review before replacing it.");
+    }
     await tx.campaignReview.updateMany({ where: { outputId, revokedAt: null }, data: { revokedAt: new Date() } });
     await tx.campaignReview.create({ data: { outputId, exportId, reelRevision: reel.revision, factRevision: campaign.revision, tokenHash: tokenHash(token), caption: reel.caption, expiresAt: new Date(Date.now() + 7 * 86400_000) } });
   });

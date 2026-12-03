@@ -23,7 +23,7 @@ export default async function PlanShootPage() {
       <p className="muted" style={{ marginBottom: 16 }}>
         A short shot list for your phone: what to film, in what order, and how. Tick each shot as you go.
       </p>
-      <ShootPlanner />
+      <ShootPlanner key={`${user.workspaceId}:${user.id}`} workspaceId={user.workspaceId} userId={user.id} />
     </main>
   );
 }

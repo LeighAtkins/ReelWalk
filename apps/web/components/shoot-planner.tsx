@@ -1,17 +1,18 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { PROPERTY_TYPES, ROOM_NAMES, SHOT_MOVE_LABELS, acceptFor, matchUploadsToShots, type PropertyType, type Shot } from "@reelwalk/core";
 import { createReel } from "@/app/actions";
 import { makeShotList } from "@/app/shoot-actions";
 import { setPendingFiles } from "@/lib/pending-files";
+import { savedPlanSchema } from "@/lib/saved-shoot";
 import { CheckIcon, PlusIcon, SparkIcon } from "./icons";
 
 /** Saved on the phone, so a shot list survives the camera app, a reload or a dropped signal mid-shoot. */
-const STORAGE_KEY = "reelwalk:shoot-plan";
 
-type Plan = { shots: Shot[]; note: string; source: "ai" | "standard"; why?: string; ticked: boolean[] };
+
+type Plan = { label?: string; shots: Shot[]; note: string; source: "ai" | "standard"; why?: string; ticked: boolean[] };
 
 const PICKABLE_ROOMS = ROOM_NAMES.filter((room) => room !== "exterior" && room !== "front door");
 const STARTING_ROOMS = ["living room", "kitchen", "primary bedroom", "bathroom"];
@@ -22,7 +23,8 @@ const STARTING_ROOMS = ["living room", "kitchen", "primary bedroom", "bathroom"]
  * the order they were filmed, each one knowing its room, and the editor
  * opens as from New reel or Make it for me.
  */
-export function ShootPlanner() {
+export function ShootPlanner({ workspaceId, userId }: { workspaceId: string; userId: string }) {
+  const storageKey = `reelwalk:shoot-plan:${encodeURIComponent(workspaceId)}:${encodeURIComponent(userId)}`;
   const router = useRouter();
   const [propertyType, setPropertyType] = useState<PropertyType>("house");
   const [rooms, setRooms] = useState<string[]>(STARTING_ROOMS);
@@ -31,26 +33,29 @@ export function ShootPlanner() {
   const [plan, setPlan] = useState<Plan | null>(null);
   const [busy, setBusy] = useState<"plan" | "start" | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const restored = useRef(false);
+  const [replacing, setReplacing] = useState(false);
+  const [visitOnly, setVisitOnly] = useState(false);
+  const [restored, setRestored] = useState(false);
 
   useEffect(() => {
-    if (restored.current) return;
-    restored.current = true;
+    setPlan(null);
+    setRestored(false);
     try {
-      const saved = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null") as Plan | null;
-      if (saved?.shots?.length) setPlan(saved);
+      const saved = savedPlanSchema.safeParse(JSON.parse(localStorage.getItem(storageKey) ?? "null"));
+      if (saved.success) { setPlan(saved.data); setRestored(true); }
     } catch {
       // A damaged save is a fresh start.
     }
-  }, []);
+  }, [storageKey]);
 
   function keep(next: Plan | null) {
     setPlan(next);
+    setVisitOnly(false);
     try {
-      if (next) localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-      else localStorage.removeItem(STORAGE_KEY);
+      if (next) localStorage.setItem(storageKey, JSON.stringify(next));
+      else localStorage.removeItem(storageKey);
     } catch {
-      // Private browsing: the list still works for this visit.
+      setVisitOnly(true);
     }
   }
 
@@ -63,7 +68,9 @@ export function ShootPlanner() {
       setError(result.message);
       return;
     }
-    keep({ shots: result.list.shots, note: result.list.note, source: result.list.source, why: result.list.why, ticked: result.list.shots.map(() => false) });
+    setRestored(false);
+    setReplacing(false);
+    keep({ label: `${propertyType} · ${rooms.join(", ")}`, shots: result.list.shots, note: result.list.note, source: result.list.source, why: result.list.why, ticked: result.list.shots.map(() => false) });
   }
 
   async function start(files: File[], autopilot: boolean) {
@@ -82,9 +89,10 @@ export function ShootPlanner() {
     }
   }
 
-  if (!plan) {
+  if (!plan || replacing) {
     return (
       <section className="shoot" aria-label="Plan my shoot">
+        {plan && <button disabled={!!busy} onClick={() => setReplacing(false)}>Back to saved checklist</button>}
         <div className="field">
           <span>What are you filming?</span>
           <div className="choice-row choice-wrap" role="group" aria-label="Property type">
@@ -129,6 +137,8 @@ export function ShootPlanner() {
   const done = plan.ticked.filter(Boolean).length;
   return (
     <section className="shoot" aria-label="Shot list">
+      {visitOnly && <p role="status">Saved for this visit only</p>}
+      {restored && <p role="status">Restored shoot: {plan.label ?? plan.shots.map(shot => shot.room).join(", ")}</p>}
       <p className="muted small" data-testid="shot-list-source">
         {plan.source === "ai" ? plan.note || "Film in this order and tick each shot as you go." : plan.why ?? plan.note}
       </p>
@@ -190,7 +200,7 @@ export function ShootPlanner() {
           void start(files, false);
         }} />
       </label>
-      <button type="button" className="btn btn-quiet btn-block" disabled={busy !== null} onClick={() => keep(null)}>
+      <button type="button" className="btn btn-quiet btn-block" disabled={busy !== null} onClick={() => setReplacing(true)}>
         Plan another shoot
       </button>
       {error ? <p className="error small" role="alert">{error}</p> : null}

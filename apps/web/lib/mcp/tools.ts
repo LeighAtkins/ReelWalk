@@ -279,6 +279,7 @@ const listMedia: ToolSpec = {
     const { kind, query, includeStarter, limit, offset } = args as { kind?: "VIDEO" | "IMAGE" | "AUDIO"; query?: string; includeStarter: boolean; limit: number; offset: number };
     const where = {
       ...(includeStarter ? mediaScope(ctx.user.workspaceId) : { workspaceId: ctx.user.workspaceId }),
+      styleReference: { is: null },
       ...(kind ? { kind } : {}),
       ...(query ? { fileName: { contains: query, mode: "insensitive" as const } } : {}),
       instagramAudioId: null,

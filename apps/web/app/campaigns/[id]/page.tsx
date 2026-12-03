@@ -21,8 +21,8 @@ export default async function CampaignPage({ params, searchParams }: { params: P
     const generation = timelineGeneration(output.reel.timeline);
     const job = output.reel.renderJobs.find((entry) => timelineGeneration(parseReelExportPayload(entry.payload).timeline) === generation && entry.caption === output.reel.caption);
     const urls = job?.status === "SUCCEEDED" ? await outputUrls(job) : null;
-    const approved = job && output.reviews.find((review) => !review.revokedAt && review.expiresAt > new Date() && review.approvedAt && review.exportId === job.id && review.reelRevision === output.reel.revision && review.factRevision === campaign.revision && review.caption === output.reel.caption);
-    return { output, job, urls, approved };
+    const currentReview = job && output.reviews.find((review) => !review.revokedAt && review.expiresAt > new Date() && review.exportId === job.id && review.reelRevision === output.reel.revision && review.factRevision === campaign.revision && review.caption === output.reel.caption);
+    return { output, job, urls, currentReview, approved: currentReview?.approvedAt ? currentReview : null };
   }));
   return <main style={{ maxWidth: 950, margin: "32px auto", padding: 20 }} data-testid="listing-campaign">
     {active ? <AutoRefresh active={active} /> : null}
@@ -32,7 +32,7 @@ export default async function CampaignPage({ params, searchParams }: { params: P
     {query.updated ? <p role="status">Details updated across all three cuts. Export the new cuts before requesting review.</p> : null}
     {query.queued ? <p role="status">Export requested. Each finished cut has its own review and delivery.</p> : null}
     <section aria-label="Campaign outputs" style={{ display: "grid", gap: 24, gridTemplateColumns: "repeat(auto-fit, minmax(240px, 1fr))" }}>
-      {entries.map(({ output, job, urls, approved }) => <article key={output.id} data-testid={`campaign-${output.role}`}>
+      {entries.map(({ output, job, urls, approved, currentReview }) => <article key={output.id} data-testid={`campaign-${output.role}`}>
         <h2>{CAMPAIGN_ROLE_LABELS[output.role as CampaignRole]}</h2>
         <p>{(timelineDurationMs(parseTimeline(output.reel.timeline)) / 1000).toFixed(1)} seconds · <Link href={`/reels/${output.reelId}`}>Edit cut</Link></p>
         {urls ? <video src={urls.playUrl} controls muted playsInline preload="metadata" style={{ width: "100%", maxHeight: 400 }} /> : <p role="status">{job ? job.status === "FAILED" ? "Export failed. Retry this cut." : `${job.status.toLowerCase()}…` : "Current cut needs an export."}</p>}
@@ -43,7 +43,7 @@ export default async function CampaignPage({ params, searchParams }: { params: P
         </form>
         {urls && job ? <>
           <p><a href={urls.downloadUrl} download>Download current preview</a> · <Link href={`/reels/${output.reelId}/export?v=${job.id}`}>Export details</Link></p>
-          <form action={requestCampaignReview}><input type="hidden" name="campaignId" value={id} /><input type="hidden" name="outputId" value={output.id} /><input type="hidden" name="exportId" value={job.id} /><button className="btn btn-quiet">Create review link for this version</button></form>
+          <form action={requestCampaignReview}><input type="hidden" name="campaignId" value={id} /><input type="hidden" name="outputId" value={output.id} /><input type="hidden" name="exportId" value={job.id} />{currentReview ? <details><summary>Replace review link</summary><p>This revokes the previous link{approved ? " and withdraws the current approval" : ""}.</p><button name="expectedReviewId" value={currentReview.id} className="btn btn-quiet">Confirm replacement</button></details> : <button className="btn btn-quiet">Create review link for this version</button>}</form>
           <p className="small">Opens a seven-day link pinned to this exact video and caption. Creating another link revokes the previous link.</p>
           {approved ? <section data-testid="approved-delivery"><strong>Approved by {approved.reviewerName}</strong><p><a className="btn" href={urls.downloadUrl} download>Download approved video</a></p><p style={{ whiteSpace: "pre-wrap" }}>{approved.caption}</p><p className="small">Approval applies only to this version. Reviewer names are self-reported.</p></section> : <p>Not approved for delivery.</p>}
         </> : null}
@@ -54,7 +54,7 @@ export default async function CampaignPage({ params, searchParams }: { params: P
       </article>)}
     </section>
     <section style={{ marginTop: 40 }}><h2>Shared listing details</h2><p>Preview the changes, then apply them to all three outputs. Separately edited facts or captions must be reconciled first.</p>
-      <CampaignFactsForm key={`${campaign.revision}:${campaign.outputs.map((output) => `${output.reelId}-${output.reel.revision}`).join(":")}`} initial={campaignFactsSchema.parse(campaign.facts)} campaign={{ id, title: campaign.title, revision: campaign.revision, reels: Object.fromEntries(campaign.outputs.map((output) => [output.reelId, output.reel.revision])) }} requestKey={randomUUID()} action={applyCampaign} />
+      <CampaignFactsForm key={campaign.revision} initial={campaignFactsSchema.parse(campaign.facts)} campaign={{ id, title: campaign.title, revision: campaign.revision, reels: Object.fromEntries(campaign.outputs.map((output) => [output.reelId, output.reel.revision])) }} requestKey={randomUUID()} action={applyCampaign} />
     </section>
   </main>;
 }

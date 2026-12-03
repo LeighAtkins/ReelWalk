@@ -1,0 +1,27 @@
+.player:global(.export-frame) {
+  width: min(100%, 410px);
+  max-width: 100%;
+}
+
+.page:global(.share), .layout:global(.export), .details {
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
+}
+.details {
+  display: grid;
+  gap: 1rem;
+  align-content: start;
+}
+.details :global(.export-actions) { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.caption { white-space: pre-wrap; overflow-wrap: anywhere; }
+@media (max-width: 859px) {
+  .player:global(.export-frame) { width: min(100%, 33vh); justify-self: center; }
+}
+@media (min-width: 860px) {
+  .page:global(.share) { max-width: 1040px; }
+  .layout:global(.export) {
+    grid-template-columns: minmax(0, 410px) minmax(0, 1fr);
+    align-items: start;
+    gap: 24px;
+  }
+}

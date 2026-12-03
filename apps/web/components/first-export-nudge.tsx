@@ -11,7 +11,7 @@ import type { FirstExportNudge } from "@/lib/first-export-nudge";
  * (Agent by default); Not now just hides it. It is shown once per studio, by
  * the server, so a reload does not bring it back.
  */
-export function FirstExportNudgeCard({ nudge }: { nudge: FirstExportNudge }) {
+export function FirstExportNudgeCard({ nudge, workspaceId }: { nudge: FirstExportNudge; workspaceId?: string }) {
   const [hidden, setHidden] = useState(false);
   if (hidden) return null;
   return (
@@ -19,6 +19,7 @@ export function FirstExportNudgeCard({ nudge }: { nudge: FirstExportNudge }) {
       <p className="export-nudge-message">{nudge.message}</p>
       <p className="muted small">{nudge.price}</p>
       <form action={startCheckout} className="export-nudge-actions">
+        {workspaceId && <input type="hidden" name="workspaceId" value={workspaceId} />}
         <input type="hidden" name="plan" value={nudge.plan} />
         <input type="hidden" name="interval" value={nudge.interval} />
         <input type="hidden" name="from" value="first-export" />

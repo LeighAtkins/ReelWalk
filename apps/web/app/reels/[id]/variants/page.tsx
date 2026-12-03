@@ -111,7 +111,7 @@ export default async function VariantsPage({
               return (
                 <li key={variant.reelId}>
                   <Link
-                    href={job ? `/reels/${variant.reelId}/export` : `/reels/${variant.reelId}`}
+                    href={`/reels/${variant.reelId}`}
                     className="reel-card"
                     prefetch={false}
                     data-winner={winner || undefined}
@@ -119,7 +119,6 @@ export default async function VariantsPage({
                   >
                     <span className="reel-thumb">
                       {covers[index] ? <img src={covers[index]!} alt="" loading="lazy" /> : <span className="empty-frame">No media</span>}
-                      {job ? <StatusBadge status={job.status} /> : null}
                       <span className="chip timecode reel-duration">{formatDuration(durationOf(timelines[index]))}</span>
                       <LinkPending />
                       <span className="reel-meta">
@@ -130,6 +129,9 @@ export default async function VariantsPage({
                         <span className="reel-card-when">{variant.lengthS} s version</span>
                       </span>
                     </span>
+                  </Link>
+                  <Link className="link small" href={`/reels/${variant.reelId}/export`} prefetch={false} aria-label={`Export ${variant.reel.title}${job ? ", " + job.status.toLowerCase() : ""}`}>
+                    Export {job && <StatusBadge status={job.status} />}
                   </Link>
                   {numbers && (numbers.views !== null || numbers.reach !== null) ? (
                     <span className="variant-numbers" data-testid="variant-numbers">

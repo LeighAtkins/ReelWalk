@@ -9,7 +9,7 @@ export default function DataDeletionPage() {
 
       <h2>Instagram connection</h2>
       <p>
-        Open <a href="/account">Account</a> and tap <strong>Disconnect</strong> under Instagram. The stored access token, account id and
+        As the studio owner, open <a href="/account#instagram">Account</a> and tap <strong>Disconnect</strong> under Instagram. The stored access token, account id and
         username are deleted immediately. You can also remove ReelWalk from your Facebook or Instagram settings under Apps and websites,
         which revokes the token on Meta&apos;s side.
       </p>
@@ -19,8 +19,7 @@ export default function DataDeletionPage() {
 
       <h2>Your whole account</h2>
       <p>
-        Open <a href="/account#delete">Account</a>, enter your password under <strong>Delete account</strong> and confirm. Your account,
-        studio, media, reels, renders and any connected-account tokens are deleted at once, from the database and from storage.
+        Open <a href="/account#delete">Account</a>, enter your password under <strong>Delete account</strong> and confirm. Your sign-in and every studio where you are the only member are permanently deleted, including their media, reels, renders and connected-account tokens. You leave shared studios. Their other members keep access to the studio and its content.
       </p>
       <p>
         If you can no longer sign in, email{" "}

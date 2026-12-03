@@ -9,3 +9,9 @@
 export function mediaScope(workspaceId: string) {
   return { OR: [{ workspaceId }, { shared: true }], styleReference: { is: null } };
 }
+
+/** The ticket's reserved directory survives confirmation retries and lost responses. */
+export function referenceUploadData(workspaceId: string, objectKey: string, title: string, sourceUrl: string | null) {
+  if (!objectKey.startsWith(`uploads/${workspaceId}/references/`)) return {};
+  return { styleReference: { create: { workspaceId, status: "pending", title: title.slice(0, 120), sourceUrl } } };
+}

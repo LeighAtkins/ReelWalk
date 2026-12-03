@@ -28,6 +28,7 @@ import {
   type BuildPreset,
   type ViewWindow,
 } from "@reelwalk/core";
+import { pollJob } from "@/lib/walk-job-status";
 import { uploadFile } from "./editor/upload";
 import { PauseIcon, PlayIcon } from "./icons";
 
@@ -47,20 +48,9 @@ type Phase =
   | { kind: "reading"; progress: number | null; note: string }
   | { kind: "refused"; message: string }
   | { kind: "pin" }
-  | { kind: "failed"; message: string };
+  | { kind: "failed"; message: string; reconnect?: boolean };
 
 const ALTITUDE_UNSURE = 0;
-
-async function pollJob(jobId: string, signal: { stopped: boolean }): Promise<{ ok: true; result: unknown } | { ok: false; message: string }> {
-  for (;;) {
-    if (signal.stopped) return { ok: false, message: "Stopped." };
-    const response = await fetch(`/api/ai-jobs/${jobId}`, { cache: "no-store" }).catch(() => null);
-    const body = (await response?.json().catch(() => null)) as { status?: string; result?: unknown; error?: string } | null;
-    if (body?.status === "DONE") return { ok: true, result: body.result };
-    if (body?.status === "FAILED" || body?.status === "UNRESOLVED") return { ok: false, message: body.error ?? "That did not work. Try again." };
-    await new Promise((resolve) => setTimeout(resolve, 2000));
-  }
-}
 
 export function WalkBlock({ initialAssetId = null }: { initialAssetId?: string | null }) {
   const router = useRouter();
@@ -68,43 +58,51 @@ export function WalkBlock({ initialAssetId = null }: { initialAssetId?: string |
   const [assetId, setAssetId] = useState<string | null>(initialAssetId);
   const [build, setBuild] = useState<BuildPreset | null>(null);
   const [altitude, setAltitude] = useState<number | null>(null);
+  const [savedPin, setSavedPin] = useState<BlockPin | null>(null);
   const [ready, setReady] = useState<Ready | null>(null);
-  const stop = useRef({ stopped: false });
-  useEffect(() => {
-    // Set again on every mount: a remount (React's development double mount, a fast refresh) must not stay stopped.
-    const flag = { stopped: false };
-    stop.current = flag;
-    return () => void (flag.stopped = true);
-  }, []);
+  type Task = { step: "start" | "solve" } | { step: "poll" | "reveal-poll"; jobId: string } | { step: "reveal"; pin: BlockPin; requestId: string };
+  const [task, setTask] = useState<Task>({ step: "start" });
+  const [attempt, setAttempt] = useState(0);
 
-  // Read the land as soon as the clip is in storage; the questions are answered meanwhile.
   useEffect(() => {
     if (!assetId) return;
-    let cancelled = false;
-    (async () => {
-      setPhase((p) => (p.kind === "reading" ? { ...p, note: "Reading your land in 3D… about a minute" } : p));
-      const start = await fetch(`/api/blocks/${assetId}`, { method: "POST" }).catch(() => null);
-      let body = (await start?.json().catch(() => null)) as { ok?: boolean; status?: string; jobId?: string; message?: string } | null;
-      if (body?.status === "pending" && body.jobId) {
-        const done = await pollJob(body.jobId, stop.current);
-        if (!done.ok) return void (!cancelled && setPhase({ kind: "failed", message: done.message }));
-        body = (await (await fetch(`/api/blocks/${assetId}`, { cache: "no-store" })).json().catch(() => null)) as typeof body;
+    const controller = new AbortController();
+    const { signal } = controller;
+    async function read() {
+      if (task.step === "poll" || task.step === "reveal-poll") {
+        const done = await pollJob(task.jobId, signal);
+        if (signal.aborted) return;
+        if (!done.ok) return setPhase({ kind: "failed", message: done.message, reconnect: done.reconnect });
+        if (task.step === "reveal-poll") {
+          const { reelId } = done.result as { reelId: string };
+          router.push(`/reels/${reelId}`);
+        } else setTask({ step: "solve" });
+        return;
       }
-      if (cancelled) return;
-      const state = body as ({ status?: string; message?: string } & Partial<Ready>) | null;
-      if (state?.status === "ready" && state.solve && state.stillUrl && state.videoUrl) setReady({ solve: state.solve, stillUrl: state.stillUrl, videoUrl: state.videoUrl });
-      else if (state?.status === "refused") setPhase({ kind: "refused", message: state.message ?? "This clip cannot be read in 3D." });
-      else setPhase({ kind: "failed", message: state?.message ?? "Could not read the land. Check your connection and try again." });
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [assetId]);
+      const reveal = task.step === "reveal";
+      const response = await fetch(`/api/blocks/${assetId}${reveal ? "/reveal" : ""}`, {
+        method: task.step === "solve" ? "GET" : "POST", cache: "no-store", signal,
+        ...(task.step === "reveal" ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify({ requestId: task.requestId, pin: task.pin }) } : {}),
+      });
+      if (response.status === 401) throw new Error("Sign in again to continue.");
+      const body = await response.json();
+      if (signal.aborted) return;
+      if (!response.ok) throw new Error(body.message ?? "Clip status is unavailable.");
+      if (body.jobId) setTask({ step: reveal ? "reveal-poll" : "poll", jobId: body.jobId });
+      else if (body.status === "ready" && body.solve && body.stillUrl && body.videoUrl) setReady(body);
+      else if (body.status === "refused") setPhase({ kind: "refused", message: body.message ?? "This clip cannot be read in 3D." });
+      else throw new Error(body.message ?? "Could not read the land. Check your connection.");
+    }
+    void read().catch(reason => {
+      if (!signal.aborted) setPhase({ kind: "failed", reconnect: true, message: reason instanceof Error ? reason.message : "Clip status is unavailable." });
+    });
+    return () => controller.abort();
+  }, [assetId, task, attempt, router]);
 
   // Both answers in and the land read: the pin screen.
   useEffect(() => {
-    if (ready && build && altitude !== null && phase.kind === "reading") setPhase({ kind: "pin" });
-  }, [ready, build, altitude, phase.kind]);
+    if (!task.step.startsWith("reveal") && ready && build && altitude !== null && phase.kind === "reading") setPhase({ kind: "pin" });
+  }, [ready, build, altitude, phase.kind, task.step]);
 
   async function pick(file: File) {
     setPhase({ kind: "reading", progress: 0, note: "Uploading your clip…" });
@@ -120,18 +118,13 @@ export function WalkBlock({ initialAssetId = null }: { initialAssetId?: string |
   if (phase.kind === "pin" && ready && build && assetId)
     return (
       <PinScreen
-        ready={ready}
+        savedPin={savedPin} ready={ready}
         build={build}
         altitude={altitude || null}
         onMake={async (pin) => {
-          const requestId = `walk-${crypto.randomUUID()}`;
-          const response = await fetch(`/api/blocks/${assetId}/reveal`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ requestId, pin }) }).catch(() => null);
-          const body = (await response?.json().catch(() => null)) as { jobId?: string; message?: string } | null;
-          if (!body?.jobId) return setPhase({ kind: "failed", message: body?.message ?? "Could not start the reveal. Try again." });
-          const done = await pollJob(body.jobId, stop.current);
-          if (!done.ok) return setPhase({ kind: "failed", message: done.message });
-          const { reelId } = done.result as { reelId: string };
-          router.push(`/reels/${reelId}`);
+          setSavedPin(pin);
+          setTask({ step: "reveal", requestId: `walk-${crypto.randomUUID()}`, pin });
+          setPhase({ kind: "reading", progress: null, note: "Drawing your reveal…" });
         }}
       />
     );
@@ -166,7 +159,7 @@ export function WalkBlock({ initialAssetId = null }: { initialAssetId?: string |
         </div>
       ) : null}
 
-      {phase.kind === "reading" ? (
+      {phase.kind === "reading" && !task.step.startsWith("reveal") ? (
         <>
           <fieldset className="walk-q">
             <legend>What would you build here?</legend>
@@ -200,7 +193,12 @@ export function WalkBlock({ initialAssetId = null }: { initialAssetId?: string |
           <p className="error" role="alert">
             {phase.message}
           </p>
-          <button type="button" className="btn btn-quiet" onClick={() => (setAssetId(null), setReady(null), setPhase({ kind: "pick" }))}>
+          {phase.kind === "failed" && phase.reconnect && <button type="button" className="btn" onClick={() => {
+            setPhase({ kind: "reading", progress: null, note: "Checking your clip…" });
+            setAttempt(value => value + 1);
+          }}>{task.step === "solve" ? "Retry loading the solve" : "Reconnect and check this clip"}</button>}
+          {phase.kind === "failed" && !phase.reconnect && savedPin && ready && <button onClick={() => setPhase({ kind: "pin" })}>Edit placement and retry</button>}
+          <button type="button" className="btn btn-quiet" onClick={() => (setBuild(null), setAltitude(null), setSavedPin(null), setTask({ step: "start" }), setAssetId(null), setReady(null), setPhase({ kind: "pick" }))}>
             Try another clip
           </button>
         </div>
@@ -217,10 +215,10 @@ function stagePoint(event: ReactPointerEvent<Element>, stage: SVGSVGElement): [n
   return [((event.clientX - box.left) / box.width) * OUTPUT.width, ((event.clientY - box.top) / box.height) * OUTPUT.height];
 }
 
-function PinScreen({ ready, build, altitude, onMake }: { ready: Ready; build: BuildPreset; altitude: number | null; onMake: (pin: BlockPin) => Promise<void> }) {
+function PinScreen({ savedPin, ready, build, altitude, onMake }: { savedPin: BlockPin | null; ready: Ready; build: BuildPreset; altitude: number | null; onMake: (pin: BlockPin) => Promise<void> }) {
   const { solve } = ready;
   const [pin, setPin] = useState<BlockPin>(() =>
-    initialPin(solve, build, altitude ? { factor: scaleFromAltitude(solve, altitude), basis: "stated" } : { factor: 1, basis: "assumed" }),
+    savedPin ?? initialPin(solve, build, altitude ? { factor: scaleFromAltitude(solve, altitude), basis: "stated" } : { factor: 1, basis: "assumed" }),
   );
   const [drag, setDrag] = useState<Drag>(null);
   const [measure, setMeasure] = useState<{ a: [number, number] | null; b: [number, number] | null } | null>(null);
@@ -266,30 +264,34 @@ function PinScreen({ ready, build, altitude, onMake }: { ready: Ready; build: Bu
   }, [solve, pin, win]);
 
   // The live preview: the real clip, cropped and pushed in as the render will be, the drawing on top.
+  const animation = useRef(0);
+  useEffect(() => () => cancelAnimationFrame(animation.current), []);
   const tick = useCallback(() => {
     const v = video.current;
-    if (!v) return;
+    if (!v || v.paused) return;
     const t = v.currentTime * 1000;
     if (t >= revealDurationMs(solve) || v.ended) {
+      cancelAnimationFrame(animation.current);
       v.pause();
       setPlayMs(null);
       return;
     }
     setPlayMs(t);
-    requestAnimationFrame(tick);
+    animation.current = requestAnimationFrame(tick);
   }, [solve]);
 
   function play() {
     const v = video.current;
     if (!v) return;
     if (playMs !== null) {
+      cancelAnimationFrame(animation.current);
       v.pause();
       setPlayMs(null);
       return;
     }
     v.currentTime = solve.still.t;
     setPlayMs(0);
-    void v.play().then(() => requestAnimationFrame(tick)).catch(() => setPlayMs(null));
+    void v.play().then(() => { if (video.current === v && !v.paused) animation.current = requestAnimationFrame(tick); }).catch(() => setPlayMs(null));
   }
 
   function down(event: ReactPointerEvent<SVGSVGElement>) {

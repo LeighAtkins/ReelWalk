@@ -14,7 +14,7 @@ export default async function ForgotPage({ searchParams }: { searchParams: Promi
   if (await getSessionUser()) redirect("/account");
 
   return (
-    <main className="auth">
+    <main id="main-content" tabIndex={-1} className="auth">
       <header className="auth-brand">
         <span className="brand">
           <BrandMark />
@@ -28,7 +28,7 @@ export default async function ForgotPage({ searchParams }: { searchParams: Promi
         <section className="auth-card" data-testid="forgot-sent">
           <p role="status">If that address has an account, we sent a link. Check your inbox, and the spam folder if it is slow to arrive.</p>
           <p className="muted small">
-            Nothing after a few minutes? Try again with another address you may have used, or{" "}
+            Nothing after a few minutes? <Link href="/forgot" className="link">Try another email</Link> or{" "}
             <Link href="/login" className="link">
               go back to sign in
             </Link>

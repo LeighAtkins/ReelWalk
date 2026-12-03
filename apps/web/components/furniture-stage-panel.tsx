@@ -14,6 +14,13 @@ export function FurnitureStagePanel({ photos, source, stage, disabled, recoveryK
   onAssets(assets: LibraryAsset[]): void; onBalance(value: number): void; onBlocked(value: boolean): void;
 }) {
   const frame = useRef<HTMLDivElement>(null), origin = useRef<{ x: number; y: number } | null>(null);
+  const sourcePicker = useRef<HTMLSelectElement>(null);
+  const [failedUrl, setFailedUrl] = useState<string>();
+  const [refreshed, setRefreshed] = useState<{ id: string; url: string }>();
+  useEffect(() => () => {
+    if (refreshed?.url.startsWith("blob:")) URL.revokeObjectURL(refreshed.url);
+  }, [refreshed]);
+  const [imageAttempt, setImageAttempt] = useState(0);
   const [loadedSource, setLoadedSource] = useState<string>(), [regionError, setRegionError] = useState("");
   const asset = photos.find(asset => `asset:${asset.id}` === source && asset.kind === "IMAGE" && !asset.isPano);
   const input = asset ? furnitureConceptInput(asset.id, stage) : null;
@@ -68,7 +75,7 @@ export function FurnitureStagePanel({ photos, source, stage, disabled, recoveryK
   }
   return <section className={styles.propertyReview} aria-label="Furniture concept studio">
     <h3 className={styles.sectionTitle}>Furnish a selected area</h3>
-    <label className="field">Original photo<select className="text-input" disabled={disabled} value={source} onChange={event => onSource(event.target.value)}>
+    <label className="field">Original photo<select ref={sourcePicker} className="text-input" disabled={disabled} value={source} onChange={event => onSource(event.target.value)}>
       <option value="">Choose an original photo</option>{photos.filter(asset => asset.kind === "IMAGE" && !asset.isPano).map(asset => <option key={asset.id} value={`asset:${asset.id}`}>{asset.fileName}</option>)}
     </select></label>
     <p className={styles.hint}>Draw a rectangle over movable furniture and its shadows. This preview uses the same centred 9:16 crop as the edit. Pixels outside the area are restored from the original; fixed architecture inside still needs your review. The result is an AI furniture concept, not a photograph of the current property.</p>
@@ -79,9 +86,23 @@ export function FurnitureStagePanel({ photos, source, stage, disabled, recoveryK
       if (!origin.current) return; const next = furnitureRegion(origin.current, point(event)); origin.current = null;
       if (next) onChange({ ...stage, region: next }); else setRegionError("Draw an area at least 2% wide and high, or use the sliders.");
     }} onPointerCancel={() => { origin.current = null; }}>
-      <img src={asset.url} alt="Original photo, centred portrait crop for furniture editing" draggable={false} onLoad={() => setLoadedSource(asset.url)} onError={() => setLoadedSource(undefined)} />
+      <img key={`${asset.url}:${imageAttempt}`} src={refreshed?.id === asset.id ? refreshed.url : asset.url} alt="Original photo, centred portrait crop for furniture editing" draggable={false} onLoad={() => { setLoadedSource(asset.url); setFailedUrl(undefined); }} onError={() => { setLoadedSource(undefined); setFailedUrl(asset.url); }} />
       <div className={styles.furnitureRegion} style={{ left: `${region.x * 100}%`, top: `${region.y * 100}%`, width: `${region.width * 100}%`, height: `${region.height * 100}%` }}><span>Furnishing area</span></div>
     </div> : null}
+    {asset && failedUrl === asset.url && <div role="alert">This photo couldn’t load. <button type="button" onClick={async () => {
+        const captured = asset.id;
+        setFailedUrl(undefined);
+        const fresh = await import("./furniture-photo-action").then(module => module.refreshFurniturePhoto(captured)).catch(() => null);
+        let url = fresh ?? asset.url;
+        if (url === asset.url) {
+          const blob = await fetch(url, { cache: "reload" }).then(response => response.ok ? response.blob() : null).catch(() => null);
+          if (!mounted.current) return;
+          if (blob) url = URL.createObjectURL(blob);
+        }
+        if (!mounted.current) return;
+        setRefreshed({ id: captured, url });
+        setImageAttempt(value => value + 1);
+      }}>Reload photo</button> <button type="button" onClick={() => sourcePicker.current?.focus()}>Choose another</button></div>}
     <fieldset disabled={disabled}><legend>Area position and size · keyboard controls</legend>{(["x", "y", "width", "height"] as const).map(key => <label key={key} className="field">{({ x: "Left", y: "Top", width: "Width", height: "Height" })[key]} · {Math.round(region[key] * 100)}%
       <input type="range" min={key === "x" || key === "y" ? 0 : 2} max={key === "x" || key === "y" ? 98 : 100} step={1} value={Math.round(region[key] * 100)} onChange={event => adjust(key, Number(event.target.value) / 100)} />
     </label>)}</fieldset>

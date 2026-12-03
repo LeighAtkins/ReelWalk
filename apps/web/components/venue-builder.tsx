@@ -7,6 +7,7 @@ import { createVenueReel, importStockVideo, searchStockVideos } from "@/app/venu
 import type { LibraryAsset } from "@/lib/library";
 import type { StockVideo } from "@/lib/stock";
 import { formatDuration } from "@/lib/format";
+import { availableSlots, VENUE_SHOT_LIMIT } from "@/lib/upload-selection";
 import { uploadFile } from "./editor/upload";
 import { CheckIcon, PlusIcon } from "./icons";
 
@@ -37,6 +38,7 @@ export function VenueBuilder({ library, stockConfigured }: { library: LibraryAss
   const [assets, setAssets] = useState<LibraryAsset[]>(library);
   const [picked, setPicked] = useState<string[]>([]);
   const [source, setSource] = useState<Source>("library");
+  const [queued, setQueued] = useState(0);
   const [uploads, setUploads] = useState<Record<string, number>>({});
   const [query, setQuery] = useState("");
   const [stock, setStock] = useState<StockVideo[]>([]);
@@ -46,20 +48,27 @@ export function VenueBuilder({ library, stockConfigured }: { library: LibraryAss
   const [pending, start] = useTransition();
 
   const vibe = venueVibeById(vibeId)!;
+  const adding = queued + importing.length;
+  const slots = availableSlots(VENUE_SHOT_LIMIT, picked.length, adding);
   const toggle = (id: string) => setPicked((current) => (current.includes(id) ? current.filter((item) => item !== id) : [...current, id]));
 
   async function upload(files: File[]) {
     setError(null);
-    for (const file of files) {
-      const key = `${file.name}-${file.size}`;
+    const batch = files.slice(0, slots);
+    if (batch.length < files.length) setError(`Skipped ${files.length - batch.length} files. A venue reel holds ten shots.`);
+    setQueued(count => count + batch.length);
+    for (const file of batch) {
+      const key = `${file.name}-${crypto.randomUUID()}`;
       setUploads((current) => ({ ...current, [key]: 0 }));
       try {
         const asset = await uploadFile(file, (fraction) => setUploads((current) => ({ ...current, [key]: fraction })));
+        if (asset.isPano || asset.kind === "AUDIO") throw Error("Choose a regular photo or video for this reel.");
         setAssets((current) => [asset, ...current]);
         setPicked((current) => [...current, asset.id]);
       } catch (cause) {
         setError(cause instanceof Error ? cause.message : `Could not upload ${file.name}.`);
       } finally {
+        setQueued(count => count - 1);
         setUploads((current) => {
           const next = { ...current };
           delete next[key];
@@ -71,7 +80,7 @@ export function VenueBuilder({ library, stockConfigured }: { library: LibraryAss
 
   async function search() {
     setStockState("busy");
-    const result = await searchStockVideos(query);
+    const result = await searchStockVideos(query).catch(() => ({ ok: false as const, unconfigured: false, error: "Search interrupted. Try again." }));
     if (!result.ok) {
       setStockState(result.unconfigured ? "unconfigured" : "error");
       setError(result.unconfigured ? null : result.error);
@@ -83,12 +92,13 @@ export function VenueBuilder({ library, stockConfigured }: { library: LibraryAss
 
   async function useStock(video: StockVideo) {
     setImporting((current) => [...current, video.id]);
-    const result = await importStockVideo({ id: video.id });
+    const result = await importStockVideo({ id: video.id }).catch(() => ({ ok: false as const, error: "Could not add the stock clip. Try again." }));
     setImporting((current) => current.filter((id) => id !== video.id));
     if (!result.ok) {
       setError(result.error);
       return;
     }
+    if (result.asset.isPano || result.asset.kind === "AUDIO") { setError("Choose a regular photo or video for this reel."); return; }
     setAssets((current) => (current.some((asset) => asset.id === result.asset.id) ? current : [result.asset, ...current]));
     setPicked((current) => (current.includes(result.asset.id) ? current : [...current, result.asset.id]));
   }
@@ -100,7 +110,7 @@ export function VenueBuilder({ library, stockConfigured }: { library: LibraryAss
         vibeId,
         assetIds: picked,
         details: { name, cuisine, priceFrom, address, handle, dishes: dishes.filter((dish) => dish.name.trim() !== "") },
-      });
+      }).catch(() => ({ error: "Could not build the reel. Check your connection and try again." }));
       if ("error" in result) {
         setError(result.error);
         return;
@@ -110,7 +120,7 @@ export function VenueBuilder({ library, stockConfigured }: { library: LibraryAss
   }
 
   const visual = assets.filter((asset) => asset.kind !== "AUDIO" && !asset.isPano);
-  const ready = name.trim() !== "" && picked.length >= 2 && !pending;
+  const ready = name.trim() !== "" && picked.length >= 2 && !pending && adding === 0;
 
   return (
     <div className="steps">
@@ -214,6 +224,7 @@ export function VenueBuilder({ library, stockConfigured }: { library: LibraryAss
               type="file"
               multiple
               accept={acceptFor(["IMAGE", "VIDEO"])}
+              disabled={pending}
               data-testid="venue-upload"
               onChange={(event) => {
                 const files = Array.from(event.target.files ?? []);
@@ -225,7 +236,7 @@ export function VenueBuilder({ library, stockConfigured }: { library: LibraryAss
         ) : null}
         {Object.entries(uploads).map(([key, fraction]) => (
           <p key={key} className="muted small" role="status">
-            Uploading {key.split("-").slice(0, -1).join("-")} · {Math.round(fraction * 100)}%
+            Uploading {key.slice(0, -37)} · {Math.round(fraction * 100)}%
           </p>
         ))}
 
@@ -260,7 +271,7 @@ export function VenueBuilder({ library, stockConfigured }: { library: LibraryAss
                         className="library-item"
                         title={`Video by ${video.creator} on Pixabay`}
                         aria-label={`Use clip by ${video.creator}`}
-                        disabled={busy}
+                        disabled={busy || !slots || pending}
                         onClick={() => void useStock(video)}
                       >
                         <img src={video.image} alt="" />
@@ -286,6 +297,7 @@ export function VenueBuilder({ library, stockConfigured }: { library: LibraryAss
                 aria-pressed={order >= 0}
                 aria-label={asset.fileName}
                 title={asset.credit ? `${asset.fileName} (${asset.credit})` : asset.fileName}
+                disabled={pending || (order < 0 && !slots)}
                 data-testid="venue-clip"
                 onClick={() => toggle(asset.id)}
               >
@@ -298,13 +310,14 @@ export function VenueBuilder({ library, stockConfigured }: { library: LibraryAss
         {visual.length === 0 ? <p className="muted small">No clips yet. Add some from your phone or search free stock.</p> : null}
       </section>
 
+      {!slots && <p role="status">Ten-shot limit reached.</p>}
       {error ? (
         <p className="error small" role="alert">
           {error}
         </p>
       ) : null}
       <button type="button" className="btn btn-signal btn-block" disabled={!ready} onClick={build} data-testid="build-venue">
-        {pending ? (
+        {adding ? `Adding ${adding} more shots…` : pending ? (
           "Building…"
         ) : (
           <>

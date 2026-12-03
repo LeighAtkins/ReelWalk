@@ -34,7 +34,9 @@ const active = (job: Job) => ["QUEUED", "SUBMITTING", "RUNNING"].includes(job.st
 const DEFAULT_PROMPT = "Make the sequence flow naturally and keep the referenced property's identity recognisable.";
 const tierOf = (job: Job): "draft" | "final" | null => { const tier = (job.shot as { tier?: string } | null)?.tier; return tier === "draft" || tier === "final" ? tier : null; };
 
-export function AiVideoPanel({ card, onCardRecovery, onCardDraft, onCardRequest, onCardPair, photos, clips = [], selectedClip, reelId, beforeGenerate, onAdd, onLibraryAsset, initialMove = null }: {
+export function AiVideoPanel({ workspaceId, userId, onClearFailedRequest, card, onCardRecovery, onCardDraft, onCardRequest, onCardPair, photos, clips = [], selectedClip, reelId, beforeGenerate, onAdd, onLibraryAsset, initialMove = null }: {
+  workspaceId?: string; userId?: string;
+  onClearFailedRequest?(requestId: string): Promise<boolean>;
   card?: import("@reelwalk/core").ShotCard;
   onCardRecovery?(key: string, value: string): Promise<boolean>;
   onCardDraft?(draft: string, frameAssetIds: string[]): void;
@@ -95,7 +97,7 @@ export function AiVideoPanel({ card, onCardRecovery, onCardDraft, onCardRequest,
   }), []);
   const allPhotos = [...photos.filter(asset => !extraPhotos[asset.id]), ...Object.values(extraPhotos)];
   const [draftLoaded, setDraftLoaded] = useState(false), [recoveryError, setRecoveryError] = useState("");
-  const recoveryKey = shotBuilderRecoveryKey(reelId, card?.id ?? selectedClip?.id);
+  const recoveryKey = shotBuilderRecoveryKey(reelId, card?.id ?? selectedClip?.id, workspaceId, userId);
   const mediaLock = useRef(false), alive = useRef(true), scope = useRef(recoveryKey);
   scope.current = recoveryKey;
   const [mediaProgress, setMediaProgress] = useState<string | null>(null);
@@ -103,6 +105,7 @@ export function AiVideoPanel({ card, onCardRecovery, onCardDraft, onCardRequest,
   useEffect(() => {
     setDraftLoaded(false);
     try {
+      if (workspaceId && userId) localStorage.removeItem("shot-builder:library:new");
       const value = card ? card.draft : localStorage.getItem(recoveryKey);
       if (!value) {
         setFurnitureStage(undefined); setFurnitureSource(""); setFurnitureSelection(undefined); setFurnitureBlocked(false);
@@ -140,22 +143,28 @@ export function AiVideoPanel({ card, onCardRecovery, onCardDraft, onCardRequest,
     } catch { setRecoveryError("This browser could not save the shot choices. Keep this tab open; generated images are still saved on the server."); }
   }, [draftLoaded, recoveryKey, photo, last, startBase, endBase, firstMs, lastMs, generatedStart, generatedEnd, useEndReference, direction, distanceM, chosenSeconds, frameNotes, prompt, mode, move, quality, style, atmosphere, energy, harmonize, polish, draft, workflow, cinematography, reviewedPair, cameraSketch, startOnly, reviewedStart, furnitureStage, furnitureSource, furnitureSelection]);
   const requestId = useRef<string | null>(card?.request?.id ?? null);
+  const acceptedJob = useRef<{ id: string; requestId: string } | null>(null);
   const requestSignature = useRef("");
   const refresh = useCallback(async (signal?: AbortSignal) => {
-    const response = await fetch(`/api/ai/generations${card?.request ? `?requestId=${encodeURIComponent(card.request.id)}` : ""}`, { cache: "no-store", signal });
+    const lookup = card?.request?.id ?? acceptedJob.current?.requestId;
+    const response = await fetch(`/api/ai/generations${lookup ? `?requestId=${encodeURIComponent(lookup)}` : ""}`, { cache: "no-store", signal });
     const data = await response.json();
     if (!response.ok) throw new Error(data.error || "Could not load AI clips.");
     if (card?.request && onCardRequest) {
       const found = data.jobs.find((job: Job) => job.requestId === card.request!.id);
       if (found && found.id !== card.request.jobId) await onCardRequest({ ...card.request, jobId: found.id });
     }
-    setState(data); setLastCheckedAt(new Date().toISOString()); setConnectionError(null);
+    if (acceptedJob.current) {
+      if (!data.jobs.some((job: Job) => job.id === acceptedJob.current?.id)) throw Error("Waiting for the submitted video to appear.");
+      acceptedJob.current = null; requestId.current = null;
+    }
+    setState(previous => !card && lookup && previous ? { ...data, jobs: [...data.jobs, ...previous.jobs.filter(job => job.requestId !== lookup && !data.jobs.some((updated: Job) => updated.id === job.id))] } : data); setLastCheckedAt(new Date().toISOString()); setConnectionError(null);
     return data as State;
   }, [card?.request?.id]);
 
   useEffect(() => {
     const controller = new AbortController();
-    void refresh(controller.signal).catch(e => { if (!controller.signal.aborted) { setError(e.message); setConnectionError("Your saved request is retained. Refresh status when connected."); } });
+    void refresh(controller.signal).catch(() => { if (!controller.signal.aborted) { setConnectionError("Video status and credits are unavailable."); } });
     return () => controller.abort();
   }, [refresh]);
 
@@ -297,14 +306,24 @@ export function AiVideoPanel({ card, onCardRecovery, onCardDraft, onCardRequest,
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || "Could not start this shot.");
     if (card && onCardRequest && !await onCardRequest({ ...saved, jobId: result.id })) throw Error("The shot was submitted. Check the saved video request to recover it.");
+    if (!card) {
+      acceptedJob.current = { id: result.id, requestId: id };
+      setState(previous => previous && ({ ...previous, jobs: [{ id: result.id, requestId: id, status: "QUEUED", prompt: payload.prompt, shot: null, asset: null, draftId: null, error: null }, ...previous.jobs.filter(job => job.id !== result.id)] }));
+      setConnectionError("Video submitted. Checking status.");
+    }
+    try { await refresh(); }
+    catch (cause) {
+      if (!card) setConnectionError("Your video was submitted. Retry status to see its progress.");
+      throw cause;
+    }
     requestId.current = null;
-    await refresh();
   }
 
   async function generate(event: React.FormEvent) {
     event.preventDefault();
     setError(null);
     if (busy || card?.request) return;
+    if (!card && (acceptedJob.current || connectionError)) { await refresh().catch(() => setConnectionError("Retry the connection to check your video.")); return; }
     setBusy(true);
     try {
       const payload = videoPayload();
@@ -338,14 +357,19 @@ export function AiVideoPanel({ card, onCardRecovery, onCardDraft, onCardRequest,
 
   /** "Make it final" (ADR 0076): the finished draft's prompt, frames and seed on the full model; the server reads them from the draft. */
   async function makeFinal(job: Job) {
+    if (busy || acceptedJob.current || connectionError) return;
     setError(null); setBusy(true);
+    const id = crypto.randomUUID();
     try {
       const response = await fetch("/api/ai/generations", {
         method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ requestId: crypto.randomUUID(), prompt: job.prompt, finalOf: job.id }),
+        body: JSON.stringify({ requestId: id, prompt: job.prompt, finalOf: job.id }),
       });
       const result = await response.json();
       if (!response.ok) throw new Error(result.error || "Could not make this draft final.");
+      acceptedJob.current = { id: result.id, requestId: id };
+      setState(previous => previous && ({ ...previous, jobs: previous.jobs.map(previousJob => previousJob.id === job.id ? { ...previousJob, finalId: result.id } : previousJob) }));
+      setConnectionError("Final video submitted. Check its status.");
       await refresh();
     } catch (e) { setError(e instanceof Error ? e.message : "Connection interrupted. Try again to check this request."); }
     finally { setBusy(false); }
@@ -376,14 +400,28 @@ export function AiVideoPanel({ card, onCardRecovery, onCardDraft, onCardRequest,
     </label>
   </section>;
 
+  const disabledReason = connectionError ? "Reconnect to check your balance and video status." :
+    !state ? "Checking video status and credits…" : !state.enabled ? "Video generation is unavailable." :
+    state.balance.remaining < credits ? `This clip needs ${credits} credits.` :
+    state.jobs.filter(active).length >= AI_QUEUE_LIMIT ? "Wait for a queued video to finish." :
+    busy ? "Starting your video…" : !draftLoaded ? "Loading saved settings…" :
+    !distanceValid && direction !== null ? "Choose a valid camera distance." :
+    !sketchValid ? "Complete the camera path." :
+    furnitureBlocked || !stagingMatches ? "Finish the furniture selection." :
+    !firstFrame && (direction !== null || mode !== "custom") ? "Choose a starting frame." :
+    !lastFrame && (bridge || !startOnly && useEndReference) ? "Choose an ending frame." :
+    (firstFrame && !assetFor(firstFrame)) || (lastFrame && !assetFor(lastFrame)) ? "Choose an available frame." :
+    !startReviewed || startOnly && !startPreviewsReady || guided && !pairReviewed || !guided && (startImageBlocked || !startOnly && endImageBlocked) ? "Prepare and review the selected frames." :
+    card?.request ? "Check the saved video request." : null;
   return <div className={`ai-video-panel ${styles.workspace} ${card ? styles.shotWorkspace : ""}`}>
     <header className={styles.header}>
       {!card ? <p className={styles.intro}>{guided ? "One reference. Two prepared frames. Review them, then make your video." : "Choose the pictures, review your frames, then make the video."}</p> : null}
-      <p className="ai-credit-count" role="status">{state ? `${state.balance.remaining} AI ${state.balance.remaining === 1 ? "credit" : "credits"} available` : "Loading your credits…"}</p>
+      <p className="ai-credit-count" role="status">{connectionError ? "Credit balance unavailable" : state ? `${state.balance.remaining} AI ${state.balance.remaining === 1 ? "credit" : "credits"} available` : "Loading your credits…"}</p>
     </header>
     {state && !state.enabled ? <p className="toast" role="status">AI video is being connected. Your credits are ready for when it opens.</p> : null}
     {recoveryError ? <p className="error small" role="status">{recoveryError}</p> : null}
-    {card && error ? <div role="alert"><p className="error small">{error}</p>{connectionError ? <button type="button" className="btn" onClick={() => void refresh().then(() => setError("")).catch(e => setError(e.message))}>Retry video status</button> : null}</div> : null}
+    {connectionError && <div role="alert"><p>{connectionError}</p><button type="button" className="btn" onClick={() => void refresh().catch(() => setConnectionError("Video status and credits are unavailable."))}>{acceptedJob.current ? "Retry status" : "Retry connection"}</button></div>}
+    {card && error && <p role="alert">{error}</p>}
     {mediaProgress ? <p role="status">{mediaProgress}</p> : null}
     <form onSubmit={generate} className={`ai-video-form ${styles.form}`}>
       <div className={styles.layout}>
@@ -549,7 +587,8 @@ export function AiVideoPanel({ card, onCardRecovery, onCardDraft, onCardRequest,
       {!card?.request ? <p className="muted small">New images and videos use credits. Review generated property details before publishing.</p> : null}
       {!card && error ? <p className="error small" role="alert">{error}</p> : null}
       {guided && !pairReviewed ? <p className="muted small">Prepare and select both frames above to unlock video generation.</p> : null}
-      <button className="btn btn-block" type="submit" hidden={!!card?.request} disabled={busy || !!card?.request || furnitureBlocked || !stagingMatches || !draftLoaded || !sketchValid || !startReviewed || startOnly && !startPreviewsReady || direction !== null && !distanceValid || guided && !pairReviewed || !guided && (startImageBlocked || !startOnly && endImageBlocked) || !state?.enabled || state.balance.remaining < credits || state.jobs.filter(active).length >= AI_QUEUE_LIMIT || (!firstFrame && direction !== null) || (!!firstFrame && !assetFor(firstFrame)) || (!!lastFrame && !assetFor(lastFrame)) || ((bridge || !startOnly && useEndReference) && !lastFrame) || (mode !== "custom" && !firstFrame)}>
+      {disabledReason && !card?.request && <p className="small">{disabledReason}</p>}
+      <button className="btn btn-block" type="submit" hidden={!!card?.request || !!connectionError} disabled={busy || !!card?.request || furnitureBlocked || !stagingMatches || !draftLoaded || !sketchValid || !startReviewed || startOnly && !startPreviewsReady || direction !== null && !distanceValid || guided && !pairReviewed || !guided && (startImageBlocked || !startOnly && endImageBlocked) || !state?.enabled || state.balance.remaining < credits || state.jobs.filter(active).length >= AI_QUEUE_LIMIT || (!firstFrame && direction !== null) || (!!firstFrame && !assetFor(firstFrame)) || (!!lastFrame && !assetFor(lastFrame)) || ((bridge || !startOnly && useEndReference) && !lastFrame) || (mode !== "custom" && !firstFrame)}>
         {busy ? "Starting…" : `${draftMode ? "Draft" : "Generate video ·"} ${seconds}-second clip · ${credits} ${credits === 1 ? "credit" : "credits"}`}
       </button>
       {!card?.request ? <p className="muted small"><Link href="/account">Plans and more credits</Link></p> : null}
@@ -557,6 +596,14 @@ export function AiVideoPanel({ card, onCardRecovery, onCardDraft, onCardRequest,
       </div>
     </form>
     <div className="ai-video-results" aria-live="polite">
+      {card?.request && videoJob?.status === "FAILED" && onClearFailedRequest && <button type="button" disabled={busy} onClick={async () => {
+        setBusy(true);
+        try {
+          if (!await onClearFailedRequest(card.request!.id)) throw Error();
+          requestId.current = null;
+        } catch { setError("Could not clear the attempt. Check the saved shot and try again."); }
+        finally { setBusy(false); }
+      }}>Clear failed attempt and edit again</button>}
       {card?.request && !videoJob?.asset ? <button type="button" className="btn btn-quiet" disabled={busy} onClick={() => void refresh().catch(e => setError(e.message))}>Check saved video request</button> : null}
       {card?.request?.payload && !card.request.jobId && !state?.jobs.some(job => job.requestId === card.request!.id) ? <button type="button" className="btn" disabled={busy} onClick={() => void retrySavedRequest()}>Retry saved video request</button> : null}
       {state?.jobs.filter(job => !card || job.requestId === card.request?.id).map(job => <article className="ai-video-result" key={job.id}>
@@ -568,7 +615,7 @@ export function AiVideoPanel({ card, onCardRecovery, onCardDraft, onCardRequest,
         {job.asset ? <>
           <video src={job.asset.url} controls playsInline preload="metadata" aria-label="Generated AI clip" />
           <p className="muted small">{card ? "Review your AI shot before using it." : "AI-generated · saved in your media library"}{tierOf(job) === "draft" ? " · 720p preview, silent" : ""}</p>
-          {!card && tierOf(job) === "draft" && !job.finalId && job.durationSeconds ? <button type="button" className="btn btn-block" data-testid="make-final" disabled={busy || !state?.enabled}
+          {!card && tierOf(job) === "draft" && !job.finalId && job.durationSeconds ? <button type="button" className="btn btn-block" data-testid="make-final" disabled={busy || !!connectionError || !state?.enabled}
             onClick={() => makeFinal(job)}>Make it final · {finalCredits(job)} {finalCredits(job) === 1 ? "credit" : "credits"}</button> : null}
           {tierOf(job) === "draft" && job.finalId ? <p className="muted small">Made final.</p> : null}
           {job.draftId ? <Link className="btn btn-block" href={`/reels/${job.draftId}`}>Review blended promo draft</Link> : null}

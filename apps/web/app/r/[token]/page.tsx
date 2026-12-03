@@ -1,7 +1,9 @@
+import { cache } from "react";
+import { PublicCopyCaption, PublicShareLink } from "./public-share-link";
+import styles from "./share.module.css";
 import type { Metadata } from "next";
 import { notFound } from "next/navigation";
 import { prisma } from "@reelwalk/db";
-import { CopyButton } from "@/components/copy-button";
 import { FeatureConsent } from "@/components/feature-consent";
 import { BrandMark, DownloadIcon } from "@/components/icons";
 import { outputUrls } from "@/lib/render-jobs";
@@ -16,20 +18,20 @@ export const dynamic = "force-dynamic";
  * turns the link off from the export screen.
  */
 
-async function loadShared(token: string) {
+const loadShared = cache(async (token: string) => {
   if (!/^[A-Za-z0-9_-]{8,64}$/.test(token)) return null;
   const reel = await prisma.reel.findUnique({
     where: { shareToken: token },
     include: {
       workspace: { select: { name: true } },
-      renderJobs: { where: { status: "SUCCEEDED" }, orderBy: { finishedAt: "desc" }, take: 1, include: { output: true } },
+      renderJobs: { where: { status: "SUCCEEDED", kind: "REEL" }, orderBy: { finishedAt: "desc" }, take: 1, include: { output: true } },
     },
   });
   if (!reel) return null;
   const job = reel.renderJobs[0] ?? null;
   const urls = job ? await outputUrls(job) : null;
-  return { reel, job, urls };
-}
+  return { reel, urls };
+});
 
 export async function generateMetadata({ params }: { params: Promise<{ token: string }> }): Promise<Metadata> {
   const { token } = await params;
@@ -44,7 +46,7 @@ export async function generateMetadata({ params }: { params: Promise<{ token: st
       title: shared.reel.title,
       description: shared.reel.caption.split("\n")[0] || undefined,
       url: `${base}/r/${token}`,
-      videos: shared.urls ? [{ url: shared.urls.playUrl, type: "video/mp4", width: 1080, height: 1920 }] : undefined,
+      videos: shared.urls ? [{ url: shared.urls.playUrl, type: "video/mp4" }] : undefined,
     },
     robots: { index: false },
   };
@@ -69,7 +71,7 @@ export default async function SharedReelPage({
     : null;
 
   return (
-    <main className="share">
+    <main className={`share ${styles.page}`}>
       <header className="share-head">
         <span className="brand">
           <BrandMark />
@@ -78,8 +80,8 @@ export default async function SharedReelPage({
         <span className="muted small">{reel.workspace.name}</span>
       </header>
 
-      <section className="export" data-testid="shared-reel">
-        <div className="export-frame">
+      <section className={`export ${styles.layout}`} data-testid="shared-reel">
+        <div className={`export-frame ${styles.player}`}>
           {urls ? (
             <video src={urls.playUrl} controls playsInline autoPlay muted loop data-testid="shared-video" />
           ) : (
@@ -89,21 +91,15 @@ export default async function SharedReelPage({
             </span>
           )}
         </div>
-        <div>
-          <h1>{reel.title}</h1>
-          {reel.caption ? (
-            <p className="caption-box" style={{ marginTop: 10 }} data-testid="shared-caption">
-              {reel.caption}
-            </p>
-          ) : null}
-        </div>
+        <div className={styles.details}>
         {urls ? (
           <div className="export-actions">
             <a className="btn" href={urls.downloadUrl} download>
               <DownloadIcon size={18} />
               Save video
             </a>
-            {reel.caption ? <CopyButton text={reel.caption} label="Copy caption" copied="Caption copied" /> : null}
+            {reel.caption ? <PublicCopyCaption caption={reel.caption} /> : null}
+            <PublicShareLink />
             <a className="btn btn-quiet" href="https://www.instagram.com/" target="_blank" rel="noopener">
               Open Instagram
             </a>
@@ -112,6 +108,15 @@ export default async function SharedReelPage({
             </p>
           </div>
         ) : null}
+        <div>
+          <h1>{reel.title}</h1>
+          {reel.caption ? (
+            <p className={`caption-box ${styles.caption}`} style={{ marginTop: 10 }} data-testid="shared-caption">
+              {reel.caption}
+            </p>
+          ) : null}
+        </div>
+        </div>
         {owner && urls ? (
           <FeatureConsent
             reelId={reel.id}

@@ -71,13 +71,22 @@
 
 /* A smaller pill in the top bar: the hero carries the big one. */
 .topNav :global(.btn) {
-  min-height: 36px;
+  min-height: 44px;
   padding: 0 14px;
   font-size: 16px;
 }
 
-.topNav a[href="#pricing"] {
-  display: none;
+.topNav a,
+.footer nav a {
+  display: inline-flex;
+  min-height: 44px;
+  align-items: center;
+}
+
+@media (max-width: 480px) {
+  .top { padding-inline: 12px; }
+  .topInner, .topNav { gap: 6px; }
+  .topNav :global(.btn) { padding-inline: 8px; }
 }
 
 /* ── Column and type ────────────────────────────────────────────── */
@@ -370,7 +379,7 @@
 .pricing {
   padding: 56px 0;
   border-top: 1px solid var(--line);
-  scroll-margin-top: 70px;
+  scroll-margin-top: calc(80px + var(--safe-top));
 }
 
 .pricingHead {
@@ -393,7 +402,7 @@
   position: relative;
   display: inline-flex;
   align-items: center;
-  min-height: 38px;
+  min-height: 44px;
   padding: 0 16px;
   border-radius: 999px;
   color: var(--muted);
@@ -630,10 +639,6 @@
     grid-template-columns: 1fr 1fr;
   }
 
-  .topNav a[href="#pricing"] {
-    display: inline;
-  }
-
   .phones {
     margin: 0;
     padding: 6px 0 10px;
@@ -810,7 +815,7 @@
   position: relative;
   display: inline-flex;
   align-items: center;
-  min-height: 40px;
+  min-height: 44px;
   padding: 0 14px;
   border-radius: 999px;
   color: var(--muted);
@@ -850,4 +855,14 @@
 
 .sample:has(input[value="raw"]:checked) .raw {
   display: block;
+}
+
+
+.pricingHead :is(input, label, button) {
+  scroll-margin-top: calc(84px + var(--safe-top));
+}
+
+:global([data-currency="aud"]) .pricing[data-annual-aud="false"] .interval,
+:global([data-currency="usd"]) .pricing[data-annual-usd="false"] .interval {
+  display: none;
 }

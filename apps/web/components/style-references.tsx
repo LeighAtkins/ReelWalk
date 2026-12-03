@@ -1,6 +1,7 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { canRetryReference } from "@/lib/reference-status";
 import type { StyleReferenceView } from "@/lib/style-references";
 import { uploadFile } from "./editor/upload";
 
@@ -8,10 +9,11 @@ type Pending = { name: string; progress: number; error: string | null };
 
 const seconds = (ms: number) => `${(ms / 1000).toFixed(1)} s`;
 const STATUS: Record<StyleReferenceView["status"], string> = {
+  pending: "Ready for analysis", uploading: "Upload incomplete",
   measuring: "Measuring cuts, pace and speech…",
   reading: "Reading its titles…",
   ready: "Ready",
-  failed: "Could not be read",
+  failed: "Analysis incomplete",
 };
 
 /**
@@ -19,6 +21,12 @@ const STATUS: Record<StyleReferenceView["status"], string> = {
  * kept only as a note of where it came from. Each reference is followed until its recipe is read.
  */
 export function StyleReferences({ initial, available }: { initial: StyleReferenceView[]; available: boolean }) {
+  const generation = useRef(0);
+  const transfer = useRef<AbortController | null>(null);
+  useEffect(() => () => transfer.current?.abort(), []);
+  const picker = useRef<HTMLInputElement>(null);
+  const [retryAsset, setRetryAsset] = useState<string | null>(null);
+  const [working, setWorking] = useState(false);
   const [references, setReferences] = useState(initial);
   const [pending, setPending] = useState<Pending | null>(null);
   const [link, setLink] = useState("");
@@ -27,34 +35,67 @@ export function StyleReferences({ initial, available }: { initial: StyleReferenc
 
   // Follow the references being read until each is ready or failed.
   useEffect(() => {
-    if (!reading) return;
+    if (!reading || working) return;
+    let active = true;
     const timer = setInterval(async () => {
+      const version = ++generation.current;
       const answer = await fetch("/api/references", { cache: "no-store" }).then((r) => r.json()).catch(() => null) as { ok?: boolean; references?: StyleReferenceView[] } | null;
-      if (answer?.ok && answer.references) setReferences(answer.references);
+      if (active && version === generation.current && answer?.ok && answer.references) setReferences(answer.references);
     }, 4000);
-    return () => clearInterval(timer);
-  }, [reading]);
+    return () => { active = false; clearInterval(timer); };
+  }, [reading, working]);
 
   async function add(file: File) {
     setError(null);
+    const controller = new AbortController();
+    transfer.current = controller;
     setPending({ name: file.name, progress: 0, error: null });
     try {
-      const asset = await uploadFile(file, (progress) => setPending((p) => (p ? { ...p, progress } : p)));
+      const asset = await uploadFile(file, (progress) => setPending((p) => (p ? { ...p, progress } : p)), { purpose: "reference", sourceUrl: link, signal: controller.signal, shrink: false });
+      transfer.current = null;
+      setRetryAsset(asset.id);
+      await register({ mediaAssetId: asset.id });
+      setPending(null);
+    } catch (reason) {
+      transfer.current = null;
+      setPending(null);
+      setError(reason instanceof Error ? reason.message : "Upload failed");
+    }
+  }
+
+  async function register(identity: { mediaAssetId: string } | { referenceId: string }) {
+    generation.current++;
+    setWorking(true);
+    setError(null);
+    try {
       const response = await fetch("/api/references", {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ mediaAssetId: asset.id, sourceUrl: link || null, title: file.name.replace(/\.[^.]+$/, "") }),
+        body: JSON.stringify({ ...identity }),
       });
       const answer = await response.json().catch(() => null) as { ok?: boolean; message?: string; reference?: StyleReferenceView } | null;
       if (!response.ok || !answer?.ok || !answer.reference) throw new Error(answer?.message ?? "The reference could not be added.");
       const added = answer.reference;
       setReferences((list) => [added, ...list.filter((r) => r.id !== added.id)]);
       setLink("");
-      setPending(null);
-    } catch (reason) {
-      setPending(null);
-      setError(reason instanceof Error ? reason.message : "Upload failed");
-    }
+      setRetryAsset(null);
+    } catch (cause) {
+      setError(cause instanceof Error ? cause.message : "Could not start analysis.");
+      const response = await fetch("/api/references", { cache: "no-store" }).catch(() => null);
+      const latest = response?.ok ? await response.json().catch(() => null) : null;
+      if (latest?.ok) setReferences(latest.references);
+    } finally { setWorking(false); }
+  }
+
+  async function discard(id: string) {
+    generation.current++;
+    setWorking(true);
+    try {
+      const response = await fetch(`/api/references/${id}`, { method: "DELETE" });
+      if (!response.ok) throw new Error();
+      setReferences(list => list.filter(reference => reference.id !== id));
+    } catch { setError("Could not delete this reference. Check its status and try again."); }
+    finally { setWorking(false); }
   }
 
   return (
@@ -71,9 +112,11 @@ export function StyleReferences({ initial, available }: { initial: StyleReferenc
           Link to the reel (optional)
           <input className="text-input" type="url" inputMode="url" placeholder="https://www.instagram.com/reel/…" value={link} onChange={(e) => setLink(e.target.value)} disabled={!!pending} data-testid="reference-link" />
         </label>
-        <label className={`btn ${available && !pending ? "" : "btn-disabled"}`} style={{ marginTop: 8 }}>
+        <button type="button" onClick={() => picker.current?.click()} disabled={!available || !!pending || working} className={`btn ${available && !pending ? "" : "btn-disabled"}`} style={{ marginTop: 8 }}>
           {pending ? `Uploading ${pending.name}: ${Math.round(pending.progress * 100)}%` : "Upload the reel's video"}
-          <input
+        </button>
+        {pending && !working && <button onClick={() => transfer.current?.abort()}>Cancel upload</button>}
+          <input ref={picker}
             type="file"
             accept="video/*"
             hidden
@@ -85,7 +128,7 @@ export function StyleReferences({ initial, available }: { initial: StyleReferenc
               if (file) void add(file);
             }}
           />
-        </label>
+        {retryAsset && !pending && <button className="btn" disabled={working} onClick={() => void register({ mediaAssetId: retryAsset })}>Retry analysis</button>}
         {!available ? <p className="small muted">AI is off for this workspace, so references cannot be read.</p> : null}
         {error ? <p className="small error">{error}</p> : null}
       </section>
@@ -98,10 +141,12 @@ export function StyleReferences({ initial, available }: { initial: StyleReferenc
             <li key={reference.id} className="card" data-testid="reference">
               <div style={{ display: "flex", justifyContent: "space-between", gap: 8, alignItems: "baseline" }}>
                 <strong>{reference.title ?? "Reference"}</strong>
-                <span className={`small ${reference.status === "failed" ? "error" : "muted"}`}>{STATUS[reference.status]}</span>
+                <span className={`small ${reference.status === "failed" ? "error" : "muted"}`}>{reference.status === "failed" && !reference.error ? "Uploaded · ready for analysis" : STATUS[reference.status]}</span>
               </div>
               {reference.sourceUrl ? <p className="small muted" style={{ margin: "4px 0", overflowWrap: "anywhere" }}>From {reference.sourceUrl}</p> : null}
               {reference.error ? <p className="small error">{reference.error}</p> : null}
+              {canRetryReference(reference.status) && <div><button disabled={working || !available} onClick={() => void register({ referenceId: reference.id })}>Retry analysis</button> <button disabled={working} onClick={() => void discard(reference.id)}>Discard reference</button></div>}
+              {reference.status === "ready" && <a href={`/plans?referenceId=${encodeURIComponent(reference.id)}`}>Plan a reel in this style</a>}
               {reference.recipe ? <RecipeView reference={reference} /> : null}
             </li>
           ))}

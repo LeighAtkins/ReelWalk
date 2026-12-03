@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Timeline } from "@reelwalk/core";
 import type { SaveResult } from "@/lib/save-reel";
 
-export type SaveStatus = "saved" | "unsaved" | "saving" | "error" | "conflict";
+export type SaveStatus = "saved" | "unsaved" | "saving" | "error" | "conflict" | "signed-out";
 
 /**
  * Saves the timeline and title shortly after each change. Saves go out one at
@@ -17,6 +17,7 @@ export function useAutosave(reelId: string, initialRevision: number, timeline: T
   const saved = useRef({ timeline, title });
   const inFlight = useRef<Promise<void> | null>(null);
   const timer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const disposed = useRef(false);
   const blocked = useRef(false);
   const flushRef = useRef<() => Promise<boolean>>(async () => false);
 
@@ -51,11 +52,21 @@ export function useAutosave(reelId: string, initialRevision: number, timeline: T
         });
         if (response.status === 401) {
           blocked.current = true;
-          setStatus("conflict");
-          setMessage("You were signed out. Sign in again in another tab, then reload; your changes stay on this screen until then.");
+          setStatus("signed-out");
+          setMessage("Sign in in another tab, then retry saving here.");
           return;
         }
-        if (!response.ok && response.status !== 400 && response.status !== 403) throw new Error(`save failed: ${response.status}`);
+        if (response.status === 409) {
+          const detail = await response.json().catch(() => null);
+          blocked.current = true;
+          setStatus("conflict");
+          setMessage(detail?.message ?? "This reel changed in another tab.");
+          return;
+        }
+        if (!response.ok && response.status !== 400 && response.status !== 403) {
+          const detail = await response.json().catch(() => null);
+          throw new Error(detail?.message ?? `Save failed (HTTP ${response.status}).`);
+        }
         const result = (await response.json()) as SaveResult;
         if (result.ok) {
           revision.current = result.revision;
@@ -69,16 +80,16 @@ export function useAutosave(reelId: string, initialRevision: number, timeline: T
           setStatus(result.reason === "conflict" || result.reason === "missing" ? "conflict" : "error");
           setMessage(result.message);
         }
-      } catch {
+      } catch (error) {
         setStatus("error");
         setMessage(
           navigator.onLine
-            ? "Could not save just now; trying again. Your changes stay on this screen."
+            ? error instanceof Error ? error.message : "Could not reach ReelWalk. Try again."
             : "Could not save. Check your connection; changes are kept on this screen.",
         );
         // Try again by itself; a dropped connection or a server restart is usually brief.
         clearTimeout(timer.current);
-        timer.current = setTimeout(() => void flushRef.current(), 5000);
+        if (!blocked.current) timer.current = setTimeout(() => void flushRef.current(), 5000);
       }
     })();
     await inFlight.current;
@@ -94,10 +105,10 @@ export function useAutosave(reelId: string, initialRevision: number, timeline: T
     flushRef.current = flush;
   }, [flush]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     latest.current = { timeline, title };
     if (timeline === saved.current.timeline && title === saved.current.title) return;
-    if (blocked.current) return;
+    if (disposed.current || blocked.current) return;
     setStatus("unsaved");
     clearTimeout(timer.current);
     timer.current = setTimeout(() => void flush(), 700);
@@ -112,7 +123,22 @@ export function useAutosave(reelId: string, initialRevision: number, timeline: T
     return () => document.removeEventListener("visibilitychange", onHide);
   }, [flush]);
 
-  useEffect(() => () => clearTimeout(timer.current), []);
+  const dispose = useCallback(() => {
+    disposed.current = true;
+    blocked.current = true;
+    clearTimeout(timer.current);
+  }, []);
+  useEffect(() => {
+    if (disposed.current) {
+      disposed.current = false;
+      blocked.current = false;
+    }
+    return dispose;
+  }, [dispose]);
 
-  return { status, message, flush };
+  const retry = async () => {
+    if (status === "signed-out" && !disposed.current) blocked.current = false;
+    return flush();
+  };
+  return { status, message, flush, retry, revision, dispose, saved };
 }

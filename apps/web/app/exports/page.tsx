@@ -1,3 +1,5 @@
+import { exportError } from "@/lib/export-error";
+import { mediaUrl } from "@/lib/storage";
 import Link from "next/link";
 import { LocalTime } from "@/components/local-time";
 import { exportProgressText, isActive } from "@reelwalk/core";
@@ -11,15 +13,21 @@ import { getCurrentUser } from "@/lib/workspace";
 
 export const dynamic = "force-dynamic";
 
-export default async function ExportsPage({ searchParams }: { searchParams: Promise<{ busy?: string }> }) {
-  const { busy } = await searchParams;
+export default async function ExportsPage({ searchParams }: { searchParams: Promise<{ busy?: string; status?: string; page?: string }> }) {
+  const { busy, status, page } = await searchParams;
   const user = await getCurrentUser();
-  const jobs = await prisma.renderJob.findMany({
-    where: { workspaceId: user.workspaceId, kind: { not: "PREVIEW" } },
-    orderBy: { createdAt: "desc" },
-    take: 50,
-    include: { reel: { select: { id: true, title: true, timeline: true } } },
+  const filter = ["Ready", "Rendering", "Failed"].find(value => value === status) ?? "All";
+  const index = Math.max(0, Math.min(1_000_000, Math.floor(Number(page) || 0)));
+  const limit = 50;
+  const rows = await prisma.renderJob.findMany({
+    where: { workspaceId: user.workspaceId, kind: { not: "PREVIEW" }, status: filter === "Ready" ? "SUCCEEDED" : filter === "Failed" ? "FAILED" : filter === "Rendering" ? { in: ["QUEUED", "RUNNING"] } : undefined },
+    orderBy: [{ createdAt: "desc" }, { id: "desc" }],
+    skip: index * limit,
+    take: limit + 1,
+    include: { output: { select: { objectKey: true } }, reel: { select: { id: true, title: true, timeline: true } } },
   });
+  const jobs = rows.slice(0, limit);
+  const downloads = await Promise.all(jobs.map(job => job.status === "SUCCEEDED" && job.output ? mediaUrl(job.output.objectKey, { downloadAs: `reelwalk-${job.id}.mp4` }) : null));
   const now = new Date();
   const covers = await coverUrls(jobs.map((job) => readTimeline(job.reel?.timeline)));
 
@@ -28,15 +36,23 @@ export default async function ExportsPage({ searchParams }: { searchParams: Prom
       <main className="shell">
         <AutoRefresh active={jobs.some((job) => isActive(job.status))} />
         <h1 style={{ marginBottom: 16 }}>Exports</h1>
+        <nav style={{ flexWrap: "wrap", justifyContent: "flex-start" }} aria-label="Filter exports" className="field-row">
+          {["All", "Ready", "Rendering", "Failed"].map(value => <Link key={value} className="btn btn-quiet small" aria-current={value === filter ? "page" : undefined} href={`/exports?status=${value}`}>{value}</Link>)}
+        </nav>
         {busy ? (
           <p className="error small" role="alert" style={{ marginBottom: 12 }}>
             Several exports are already rendering. Retry when one of them has finished.
           </p>
         ) : null}
-        {jobs.length === 0 ? (
+        {jobs.length === 0 && index > 0 ? (
+          <div className="empty"><strong>No exports on this page.</strong>
+            <Link href={`/exports?status=${filter}`}>Back to first page</Link>
+          </div>
+        ) : jobs.length === 0 ? (
           <div className="empty">
-            <strong>No exports yet.</strong>
+            <strong>{filter === "All" ? "No exports yet." : "No matching exports."}</strong>
             <span className="muted small">Open a reel and tap Export to make a video for Instagram.</span>
+            <Link href="/">Open your reels</Link>
           </div>
         ) : (
           <ul className="export-list">
@@ -47,7 +63,7 @@ export default async function ExportsPage({ searchParams }: { searchParams: Prom
                 </span>
                 <span className="export-row-body">
                   {job.reel ? (
-                    <Link href={`/reels/${job.reel.id}/export`} prefetch={false}>
+                    <Link href={`/reels/${job.reel.id}/export?v=${job.id}`} prefetch={false}>
                       {job.reel.title}
                     </Link>
                   ) : (
@@ -63,8 +79,8 @@ export default async function ExportsPage({ searchParams }: { searchParams: Prom
                     <span className="small muted">{[exportProgressText(job, now).phase, exportProgressText(job, now).detail].filter(Boolean).join(" · ")}</span>
                   ) : null}
                   {job.status === "FAILED" && job.error ? (
-                    <span className="small muted" title={job.error}>
-                      {friendlyError(job.error)}
+                    <span className="small muted">
+                      {exportError(job.error)}
                     </span>
                   ) : null}
                 </span>
@@ -76,22 +92,16 @@ export default async function ExportsPage({ searchParams }: { searchParams: Prom
                     </button>
                   </form>
                 ) : (
-                  <span />
+                  downloads[index] ? <a className="btn btn-quiet" download href={downloads[index]!}>Download</a> : <span />
                 )}
               </li>
             ))}
           </ul>
         )}
+        {index > 0 && <Link className="btn btn-quiet" href={`/exports?status=${filter}&page=${index - 1}`}>Previous page</Link>}
+        {rows.length > limit && <Link className="btn btn-quiet" href={`/exports?status=${filter}&page=${index + 1}`}>Next page</Link>}
       </main>
       <TabBar />
     </>
   );
-}
-
-/** Worker errors in words a person can act on; the raw message stays in the tooltip. */
-function friendlyError(error: string): string {
-  if (/SIGKILL|out of memory|OOM/i.test(error)) return "The render machine ran out of memory. Retry; long reels of 4K video can need a second try.";
-  if (/deleted/i.test(error)) return error;
-  if (/timed? ?out/i.test(error)) return "The render took too long and was stopped. Retry, or shorten the reel.";
-  return error.length > 140 ? `${error.slice(0, 140)}…` : error;
 }

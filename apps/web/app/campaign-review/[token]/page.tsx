@@ -1,7 +1,7 @@
 ﻿import { randomUUID } from "node:crypto";
 import { notFound } from "next/navigation";
 import { readCampaignReview } from "@/lib/listing-campaigns";
-import { respondReview } from "@/app/campaigns/actions";
+import { ReviewForm } from "./review-form";
 import { CopyButton } from "@/components/copy-button";
 import { appUrl } from "@/lib/app-url";
 
@@ -11,6 +11,7 @@ export default async function CampaignReviewPage({ params, searchParams }: { par
   const [{ token }, query] = await Promise.all([params, searchParams]);
   const review = await readCampaignReview(token);
   if (!review) notFound();
+  const requestKey = randomUUID();
   const base = await appUrl();
   return <main style={{ maxWidth: 650, margin: "32px auto", padding: 20 }} data-testid="campaign-review">
     <h1>{review.output.campaign.title} · {review.output.role}</h1>
@@ -22,13 +23,7 @@ export default async function CampaignReviewPage({ params, searchParams }: { par
     {query.saved ? <p role="status">Your response was saved for this version.</p> : null}
     {review.approvedAt ? <section data-testid="review-approved"><strong>Approved by {review.reviewerName}</strong><p><a className="btn" href={review.urls.downloadUrl} download>Save approved video</a></p><p>Copy the caption above with its credits and disclosures.</p></section> : <p>Awaiting approval.</p>}
     <section><h2>Feedback</h2>{review.comments.map((comment) => <p key={comment.id}><strong>{comment.name}</strong>: {comment.message}</p>)}</section>
-    <form action={respondReview} className="stack">
-      <input type="hidden" name="token" value={token} /><input type="hidden" name="requestKey" value={randomUUID()} />
-      <label className="field">Your name<input name="name" className="text-input" required maxLength={80} /></label>
-      <label className="field">Comment<textarea name="message" className="text-input" rows={4} maxLength={1200} /></label>
-      <button className="btn btn-quiet" name="decision" value="comment">Request a change</button>
-      <button className="btn" name="decision" value="approve">Approve this exact version</button>
-    </form>
+    <ReviewForm key={requestKey} token={token} requestKey={requestKey} />
     <p className="small">Anyone holding this link can respond. Names are self-reported. A change request withdraws this link's current approval. Updated cuts need a new review link.</p>
   </main>;
 }

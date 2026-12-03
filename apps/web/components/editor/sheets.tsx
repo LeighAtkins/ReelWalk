@@ -77,7 +77,6 @@ import { StockPicker } from "./stock-picker";
 import { formatDuration } from "@/lib/format";
 import type { LibraryAsset } from "@/lib/library";
 import Link from "next/link";
-import { saveCaption } from "@/app/actions";
 import { CaptionEditor } from "../caption-editor";
 import { AlertIcon, CloseIcon, InstagramIcon, PlusIcon } from "../icons";
 import { InstagramSoundBrowser } from "../instagram-sound-picker";
@@ -833,13 +832,11 @@ export function TransitionSheet({
 const PLACEMENT_NAMES: Record<ListingDetails["placement"], string> = { end: "At the end", start: "At the start", both: "Both", throughout: "Strip, whole reel", none: "Keep, don't show" };
 
 export function DetailsSheet({
-  reelId,
   details,
   onChange,
   onCaption,
   onClose,
 }: {
-  reelId: string;
   details: ListingDetails | null;
   onChange(details: ListingDetails | null): void;
   onCaption(caption: string): void;
@@ -873,11 +870,7 @@ export function DetailsSheet({
         type="button"
         className="btn btn-quiet btn-block"
         disabled={!hasDetails(current)}
-        onClick={async () => {
-          const caption = captionFromDetails(current);
-          await saveCaption({ id: reelId, caption });
-          onCaption(caption);
-        }}
+        onClick={() => onCaption(captionFromDetails(current))}
       >
         Write the post caption from these details
       </button>
@@ -959,6 +952,9 @@ export function withBrandStyle(draft: TextDraft, kit: BrandKit, name: string): T
 
 export function TextSheet({
   initial,
+  retainedDraft,
+  onClearDraft,
+  onDraftChange,
   brandKit = null,
   playheadNow,
   title,
@@ -968,6 +964,9 @@ export function TextSheet({
   onClose,
 }: {
   initial: TextDraft | null;
+  retainedDraft?: TextDraft | null;
+  onClearDraft?(): void;
+  onDraftChange?(value: TextDraft): void;
   /** The workspace's brand kit (ADR 0078): a Brand row lists its styles. Absent or null: no row. */
   brandKit?: BrandKit | null;
   /** Opened from the title's Particles or Walk-through control (ADR 0064): that part of the sheet is brought into view. */
@@ -981,7 +980,9 @@ export function TextSheet({
   onSave(draft: TextDraft): void;
   onClose(): void;
 }) {
-  const [draft, setDraft] = useState<TextDraft>(initial ?? { text: "", style: "plain", color: "#ffffff", size: 1, animation: "auto" });
+  const [localDraft, setLocalDraft] = useState<TextDraft>(initial ?? { text: "", style: "plain", color: "#ffffff", size: 1, animation: "auto" });
+  const draft = retainedDraft ?? localDraft;
+  const setDraft = onDraftChange ?? setLocalDraft;
   const previewCss = textTreatmentCss(draft);
   const focusRef = useRef<HTMLDivElement>(null);
   // After the sheet focused its first field: a control opened for one part goes there instead (no keyboard over it).
@@ -1126,7 +1127,8 @@ export function TextSheet({
         </>
       )}
       </> : <Range label="Size" value={draft.size} min={0.6} max={2} step={0.1} display={`${Math.round(draft.size*100)}%`} onChange={size=>setDraft({...draft,size})}/>}
-      <button type="button" className="btn btn-block" disabled={!draft.text.trim() || !!draft.physical3d && !!physicalTextProblem(draft.text,draft.size)} onClick={() => onSave({ ...draft, text: draft.text.trim() })}>
+      {retainedDraft && onClearDraft && <button type="button" className="btn btn-quiet" onClick={onClearDraft}>Clear text draft</button>}
+      <button type="button" className="btn btn-block sheet-sticky" disabled={!draft.text.trim() || !!draft.physical3d && !!physicalTextProblem(draft.text,draft.size)} onClick={() => onSave({ ...draft, text: draft.text.trim() })}>
         {initial ? "Save text" : draft.callout ? "Add callout" : "Add text"}
       </button>
     </Sheet>
@@ -1646,6 +1648,10 @@ export function MusicSheet({
 // ── Caption and export ──────────────────────────────────────────
 
 export function CaptionSheet({
+  error,
+  recovery,
+  status,
+  onRetry,
   reelId,
   caption,
   askAvailable = false,
@@ -1654,18 +1660,30 @@ export function CaptionSheet({
 }: {
   reelId: string;
   caption: string;
+  error?: string;
+  recovery?: ReactNode;
+  status: "saved" | "saving" | "error";
+  onRetry(): void;
   /** Whether the AI may write it (ADR 0020). */
   askAvailable?: boolean;
   onChange(caption: string): void;
   onClose(): void;
 }) {
-  // The editor keeps its own text; a caption written for you re-mounts it with the new words.
-  const [seed, setSeed] = useState(caption);
   const [writing, setWriting] = useState<"idle" | "busy" | string>("idle");
+  const [suggestion, setSuggestion] = useState<string | null>(null);
+  const dismissed = useRef(false);
+  const edits = useRef(0);
+  const currentCaption = useRef(caption);
+  currentCaption.current = caption;
+  useEffect(() => {
+    dismissed.current = false;
+    return () => { dismissed.current = true; };
+  }, []);
   return (
-    <Sheet title="Post caption" onClose={onClose}>
+    <Sheet title="Post caption" onClose={() => { dismissed.current = true; onClose(); }}>
       <p className="muted small">The text for your Instagram post. It is copied for you when you share the video.</p>
-      <CaptionEditor key={seed} reelId={reelId} initial={seed} onChange={onChange} />
+      {recovery}
+      <CaptionEditor managed error={error} reelId={reelId} initial={caption} value={caption} status={status} onRetry={onRetry} onChange={value => { edits.current++; onChange(value); }} />
       {askAvailable ? (
         <button
           type="button"
@@ -1673,29 +1691,37 @@ export function CaptionSheet({
           disabled={writing === "busy"}
           data-testid="caption-write"
           onClick={async () => {
+            const version = edits.current;
+            setSuggestion(null);
             setWriting("busy");
             const result = await fetch(`/api/reels/${reelId}/ideas`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ kind: "caption" }) })
               .then((response) => response.json() as Promise<{ ok: true; caption: string } | { ok: false; message: string }>)
               .catch(() => ({ ok: false as const, message: "Could not reach ReelWalk. Try again." }));
+            if (dismissed.current) return;
             if (!result.ok) {
               setWriting(result.message);
               return;
             }
-            await saveCaption({ id: reelId, caption: result.caption });
-            onChange(result.caption);
-            setSeed(result.caption);
+            if (version === edits.current && currentCaption.current === caption) onChange(result.caption);
+            else setSuggestion(result.caption);
             setWriting("idle");
           }}
         >
           {writing === "busy" ? "Writing…" : "Write it for me"}
         </button>
       ) : null}
+      {suggestion !== null && <section aria-label="Suggested caption">
+        <p style={{ whiteSpace: "pre-wrap" }}>{suggestion}</p>
+        <button type="button" onClick={() => { onChange(suggestion); setSuggestion(null); }}>Use suggestion</button>
+        <button type="button" onClick={() => setSuggestion(null)}>Dismiss</button>
+      </section>}
       {writing !== "idle" && writing !== "busy" ? <p className="error small">{writing}</p> : null}
     </Sheet>
   );
 }
 
 export function ExportSheet({
+  pendingUploads = 0,
   issues,
   durationMs,
   busy,
@@ -1708,6 +1734,7 @@ export function ExportSheet({
   onShowIssue,
   onClose,
 }: {
+  pendingUploads?: number;
   issues: Issue[];
   durationMs: number;
   busy: boolean;
@@ -1726,7 +1753,7 @@ export function ExportSheet({
   const ready = canExport(issues);
   const worthALook = ready && findingCount > 0;
   return (
-    <Sheet title={ready ? "Export for Instagram" : "Not ready to export"} onClose={onClose}>
+    <Sheet title={ready ? "Export for Instagram" : "Not ready to export"} onClose={() => { if (!busy) onClose(); }}>
       <p className="muted">
         {formatDuration(durationMs, true)} reel, rendered as an MP4 at 30 fps (the size depends on your plan). Usually ready in about {renderMinutes(durationMs)}; you can
         keep editing while it renders.
@@ -1752,7 +1779,7 @@ export function ExportSheet({
                 {issue.textId ? (
                   <>
                     {" "}
-                    <button type="button" className="btn btn-quiet" style={{ minHeight: 30, marginTop: 6 }} onClick={() => onShowIssue(issue)}>
+                    <button type="button" className="btn btn-quiet" style={{ minHeight: 30, marginTop: 6 }} disabled={busy} onClick={() => onShowIssue(issue)}>
                       Show me
                     </button>
                   </>
@@ -1762,7 +1789,8 @@ export function ExportSheet({
           ))}
         </ul>
       ) : null}
-      {ready ? critic : null}
+      {pendingUploads > 0 && <p role="status">Waiting for {pendingUploads} clip uploads before exporting…</p>}
+      {ready && !busy ? critic : null}
       {error ? <p className="error" role="alert">{error}</p> : null}
       {error && upgrade ? (
         <Link href="/pricing" className="btn btn-block" data-testid="upgrade-link">

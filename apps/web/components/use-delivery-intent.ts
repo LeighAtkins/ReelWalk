@@ -9,6 +9,14 @@ type Kind = "reel" | "story" | "schedule";
 export type SubmittedOptions = { audio?: unknown; aiGenerated?: boolean; story?: boolean };
 export const DeliveryLock = createContext<(kind: Kind, locked: boolean, saved?: SubmittedOptions) => void>(() => {});
 
+function safeSessionStorage(): Storage | null {
+  try {
+    return sessionStorage;
+  } catch {
+    return null;
+  }
+}
+
 export function useDeliveryIntent<T extends SubmittedOptions & { jobId: string; requestId?: string }, R extends PostStep | { ok: boolean }>(
   jobId: string, kind: Kind, send: (input: T) => Promise<R>, onStart: (input?: T) => void,
   onResult: (result: R, input: T) => void, onError: () => void, onResume?: (step: PostStep) => void,
@@ -18,7 +26,7 @@ export function useDeliveryIntent<T extends SubmittedOptions & { jobId: string; 
   const [unresolved, setUnresolved] = useState(false);
   const requestId = useRef<string | undefined>(undefined);
   const reconcile = useCallback((step: PostStep) => {
-    const pending = deliveryIntent<T>(jobId, kind, sessionStorage).reconcile(requestId.current, step);
+    const pending = deliveryIntent<T>(jobId, kind, safeSessionStorage()).reconcile(requestId.current, step);
     setUnresolved(pending);
     if (!pending) lock(kind, false);
   }, [jobId, kind, lock]);
@@ -29,7 +37,7 @@ export function useDeliveryIntent<T extends SubmittedOptions & { jobId: string; 
     busy.current = true;
     let pending = false;
     try {
-      const intent = deliveryIntent<T>(jobId, kind, sessionStorage);
+      const intent = deliveryIntent<T>(jobId, kind, safeSessionStorage());
       const saved = intent.read();
       if (!saved && !build) return;
       lock(kind, true, saved ?? undefined);

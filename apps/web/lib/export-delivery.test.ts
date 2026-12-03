@@ -83,3 +83,20 @@ it("discards queued changes during an in-flight caption save", async () => {
   expect(await pending).toBeNull();
   expect(save).toHaveBeenCalledTimes(1);
 });
+
+it("keeps a stable request ID in memory when browser storage throws", () => {
+  const broken = {
+    getItem: () => { throw new Error("SecurityError"); },
+    setItem: () => { throw new Error("QuotaExceededError"); },
+    removeItem: () => { throw new Error("SecurityError"); },
+  } as unknown as Storage;
+  const load = () => deliveryIntent<{ jobId: string; requestId?: string; story: boolean }>("job-broken", "reel", broken);
+  expect(load().read()).toBeNull();
+  const initial = load().prepare({ jobId: "job-broken", story: true });
+  expect(initial.requestId).toBeTruthy();
+  expect(load().prepare({ jobId: "job-broken", story: false })).toEqual(initial);
+  expect(load().reconcile(initial.requestId, { state: "processing", postId: "p1" })).toBe(true);
+  expect(load().read()?.postId).toBe("p1");
+  load().finish(initial.requestId);
+  expect(load().read()).toBeNull();
+});

@@ -71,7 +71,7 @@ export default async function SharedReelPage({
     : null;
 
   return (
-    <main className={`share ${styles.page}`}>
+    <main id="main-content" tabIndex={-1} className={`share ${styles.page}`}>
       <header className="share-head">
         <span className="brand">
           <BrandMark />

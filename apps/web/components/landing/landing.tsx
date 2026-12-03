@@ -177,11 +177,11 @@ export function Landing({
             <li>Cancel any time from your account. Your reels stay yours.</li>
             <li>The music and 360 rooms in the library are openly licensed, and the credit is added for you where one is needed.</li>
             <li>
-              A real address for questions: <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>, or{" "}
-              <a href={INSTAGRAM_URL} rel="noopener" target="_blank">
-                @reelwalking
-              </a>{" "}
-              on Instagram.
+              Questions? Email us or find us on Instagram.
+              <div className={styles.contactLinks}>
+                <a href={`mailto:${CONTACT_EMAIL}`}>{CONTACT_EMAIL}</a>
+                <a href={INSTAGRAM_URL} rel="noopener" target="_blank">@reelwalking</a>
+              </div>
             </li>
           </ul>
         </section>

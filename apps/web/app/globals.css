@@ -235,6 +235,11 @@ p {
   text-decoration: none;
 }
 
+a.brand {
+  min-height: 44px;
+  min-width: 44px;
+}
+
 /* The mark is one SVG in /brand, painted with the current text colour. */
 .brand-mark {
   flex: none;
@@ -4918,6 +4923,13 @@ input.inspect-scrub {
   display: inline-flex;
   align-items: center;
   min-height: 44px;
+}
+.auth-legal .link, .legal footer .link, .legal .guide-link {
+  display: inline-flex;
+  min-width: 44px;
+  min-height: 44px;
+  align-items: center;
+  justify-content: center;
 }
 .account-workspace-name { font-size: 1.2rem; }
 .account-jumps {

@@ -121,7 +121,7 @@ export default function GuidePage() {
 
       <h2>7. Let the app cut it</h2>
       <p>
-        <Link href="/signup">ReelWalk</Link> makes the first cut from your clips on your phone in about a minute, on the beat, with your
+        <Link href="/signup" className="guide-link">ReelWalk</Link> makes the first cut from your clips on your phone in about a minute, on the beat, with your
         details on a card at the end. Then you just ask for changes, the way you would ask an editor. These all work today:
       </p>
       <ul>
